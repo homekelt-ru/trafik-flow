@@ -1,0 +1,83 @@
+"""Точка входа коллектора trafik-flow."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import signal
+from collections.abc import Sequence
+
+from .collector import TrafficCollector
+from .config import ConfigError, DatabaseSettings, load_config
+from .logging_config import configure_logging
+from .repository import Repository
+from .snmp import PysnmpBackend
+
+logger = logging.getLogger(__name__)
+
+
+async def _run_forever(collector: TrafficCollector) -> None:
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+
+        def request_stop(*_args: object) -> None:
+            stop.set()
+
+        try:
+            loop.add_signal_handler(sig, request_stop)
+        except (NotImplementedError, RuntimeError):  # pragma: no cover - не main thread / Windows
+            pass
+    await collector.run_forever(stop)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="trafik-collector",
+        description="Сбор статистики трафика MikroTik и Cisco по SNMP",
+    )
+    parser.add_argument(
+        "--config",
+        default=os.environ.get("CONFIG_PATH", "/app/config/collector.yaml"),
+        help="путь к YAML-конфигурации (по умолчанию CONFIG_PATH или /app/config/collector.yaml)",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="опросить все устройства один раз и завершить работу",
+    )
+    parser.add_argument(
+        "--log-level",
+        default=os.environ.get("LOG_LEVEL", "INFO"),
+        help="уровень логирования: DEBUG, INFO, WARNING, ERROR",
+    )
+    args = parser.parse_args(argv)
+
+    configure_logging(args.log_level)
+
+    try:
+        config = load_config(args.config)
+        database = DatabaseSettings.from_env()
+    except ConfigError as exc:
+        logger.error("Ошибка конфигурации: %s", exc)
+        return 2
+
+    backend = PysnmpBackend()
+    collector = TrafficCollector(config=config, repository=Repository(database), snmp=backend)
+    try:
+        if args.once:
+            asyncio.run(collector.run_once())
+        else:
+            asyncio.run(_run_forever(collector))
+    except Exception as exc:
+        logger.error("Критическая ошибка коллектора: %s: %s", type(exc).__name__, exc)
+        return 1
+    finally:
+        backend.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

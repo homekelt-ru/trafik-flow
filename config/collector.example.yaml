@@ -1,0 +1,55 @@
+# Пример конфигурации коллектора.
+# Скопируйте в config/collector.yaml и укажите свои устройства.
+#
+# Секреты в этот файл не записываются: используйте ссылки ${ИМЯ},
+# значения которых задаются в config/secrets.env.
+
+# Интервал опроса по умолчанию для устройств без собственного poll_interval_seconds.
+poll_interval_seconds: 60
+
+# SNMP-таймаут одного запроса и число повторных передач.
+# Максимальное ожидание одного запроса: timeout_seconds * (retries + 1).
+timeout_seconds: 3
+retries: 2
+
+# Сколько устройств опрашивается одновременно.
+max_concurrent_devices: 10
+
+devices:
+  # --- MikroTik RouterOS, SNMP v2c ---
+  - name: mikrotik-edge
+    host: 192.0.2.10
+    # port: 161
+    # poll_interval_seconds: 30
+    snmp:
+      version: v2c
+      community: ${MIKROTIK_COMMUNITY}
+    interfaces:
+      # Пустой или отсутствующий include означает «все интерфейсы».
+      # Шаблоны проверяются без учёта регистра по имени, описанию и alias.
+      include:
+        - '^(ether|sfp|bonding|wlan)'
+      # exclude:
+      #   - 'mgmt'
+
+  # --- Cisco IOS / IOS-XE, SNMP v3 authPriv ---
+  - name: cisco-core
+    host: 192.0.2.20
+    # poll_interval_seconds: 30
+    snmp:
+      version: v3
+      username: ${CISCO_SNMP_USER}
+      # Необязательное имя контекста; на Cisco обычно не задаётся (пустое).
+      # context_name: public
+      # Уровни: noAuthNoPriv, authNoPriv, authPriv.
+      security_level: authPriv
+      # Протоколы: MD5, SHA, SHA224, SHA256, SHA384, SHA512.
+      auth_protocol: SHA256
+      auth_password: ${CISCO_SNMP_AUTH_PASSWORD}
+      # Протоколы: DES, 3DES, AES128, AES192, AES256.
+      # AES192/AES256 используют вариант Blumenthal (совместим с Cisco).
+      priv_protocol: AES256
+      priv_password: ${CISCO_SNMP_PRIV_PASSWORD}
+    interfaces:
+      include:
+        - '^(GigabitEthernet|TenGigabitEthernet|TwentyFiveGigE|FortyGigabitEthernet|HundredGigE|Port-channel|Gi|Te|Fa|Eth)'

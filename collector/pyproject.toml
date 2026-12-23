@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trafik-flow"
+version = "0.1.0"
+description = "Сбор статистики трафика с интерфейсов MikroTik и Cisco по SNMP"
+requires-python = ">=3.11"
+dependencies = [
+    "alembic>=1.14,<2",
+    "cryptography==51.0.1",
+    "psycopg[binary]==3.3.10",
+    "pydantic==2.14.4",
+    "pysnmp==7.1.38",
+    "PyYAML>=6.0,<7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8,<10",
+    "pytest-asyncio>=0.24,<2",
+]
+
+[project.scripts]
+trafik-collector = "trafik_flow.main:main"
+trafik-apply-policies = "trafik_flow.policies:main"
+trafik-healthcheck = "trafik_flow.healthcheck:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = [
+    "integration: требует доступную TimescaleDB (переменная TEST_DATABASE_URL)",
+]

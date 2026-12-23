@@ -1,0 +1,499 @@
+{
+  "uid": "trafik-flow-overview",
+  "title": "Trafik Flow — обзор",
+  "description": "Устройства, состояние опроса и текущая загрузка интерфейсов MikroTik и Cisco.",
+  "tags": [
+    "trafik-flow",
+    "snmp",
+    "traffic"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "graphTooltip": 1,
+  "refresh": "1m",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "1m",
+      "5m",
+      "15m",
+      "30m",
+      "1h"
+    ],
+    "time_options": [
+      "15m",
+      "1h",
+      "6h",
+      "12h",
+      "24h",
+      "7d",
+      "30d",
+      "90d"
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "links": [
+    {
+      "title": "Трафик и интерфейсы",
+      "url": "/d/trafik-flow-interfaces",
+      "type": "link",
+      "icon": "dashboard",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false,
+      "tooltip": "Перейти к детальным графикам по интерфейсу",
+      "tags": []
+    }
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Устройств в мониторинге",
+      "description": "Количество устройств из конфигурации коллектора.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "timescaledb"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 8,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "green"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "wideLayout": true,
+        "showPercentChange": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "timescaledb"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT count(*)::bigint AS \"Устройств\" FROM devices WHERE enabled = true"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Активных интерфейсов",
+      "description": "Интерфейсы, обнаруженные при последнем успешном опросе устройства.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "timescaledb"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 8,
+        "x": 8,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "green"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "wideLayout": true,
+        "showPercentChange": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "timescaledb"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT count(*)::bigint AS \"Интерфейсов\"\nFROM interfaces i\nJOIN devices d ON d.id = i.device_id\nWHERE i.present = true AND d.enabled = true"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Устройств с ошибками опроса",
+      "description": "Устройства, последний опрос которых завершился ошибкой или ещё не выполнялся.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "timescaledb"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 8,
+        "x": 16,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "wideLayout": true,
+        "showPercentChange": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "timescaledb"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT count(*)::bigint AS \"С ошибками\"\nFROM devices d\nLEFT JOIN collector_state cs ON cs.device_id = d.id\nWHERE d.enabled = true\n  AND (\n    cs.device_id IS NULL\n    OR (\n      cs.last_error IS NOT NULL\n      AND (cs.last_success_at IS NULL OR cs.last_attempt_at > cs.last_success_at)\n    )\n  )"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "row",
+      "title": "Устройства",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      },
+      "panels": []
+    },
+    {
+      "id": 5,
+      "type": "table",
+      "title": "Устройства",
+      "description": "Список устройств и результат последнего опроса.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "timescaledb"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 5
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "filterable": true,
+            "inspect": false
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "countRows": false,
+          "fields": ""
+        },
+        "sortBy": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "timescaledb"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT\n    d.name AS \"Устройство\",\n    d.host AS \"Адрес\",\n    count(i.id) FILTER (WHERE i.present) AS \"Интерфейсов\",\n    COALESCE(\n        to_char(cs.last_success_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') || ' UTC',\n        'ещё не было'\n    ) AS \"Последний успешный опрос\",\n    COALESCE(cs.last_error, '') AS \"Последняя ошибка\"\nFROM devices d\nLEFT JOIN interfaces i ON i.device_id = d.id\nLEFT JOIN collector_state cs ON cs.device_id = d.id\nWHERE d.enabled = true\nGROUP BY d.id, d.name, d.host, cs.last_success_at, cs.last_error\nORDER BY d.name"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "row",
+      "title": "Текущая загрузка интерфейсов",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 12
+      },
+      "panels": []
+    },
+    {
+      "id": 7,
+      "type": "table",
+      "title": "Текущая загрузка интерфейсов",
+      "description": "Последний замер каждого интерфейса за 15 минут. Строки отсортированы по максимальной загрузке в направлении.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "timescaledb"
+      },
+      "gridPos": {
+        "h": 12,
+        "w": 24,
+        "x": 0,
+        "y": 13
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "filterable": true,
+            "inspect": false
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Входящий, бит/с"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bps"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Исходящий, бит/с"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bps"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Вход, %"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Выход, %"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false,
+          "reducer": [
+            "sum"
+          ],
+          "countRows": false,
+          "fields": ""
+        },
+        "sortBy": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "timescaledb"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "WITH latest AS (\n    SELECT DISTINCT ON (s.interface_id)\n        s.interface_id,\n        s.time,\n        s.in_bps,\n        s.out_bps,\n        s.utilization_in_pct,\n        s.utilization_out_pct,\n        s.oper_status\n    FROM samples s\n    WHERE s.time >= now() - INTERVAL '15 minutes'\n    ORDER BY s.interface_id, s.time DESC\n)\nSELECT\n    d.name AS \"Устройство\",\n    i.name AS \"Интерфейс\",\n    i.alias AS \"Описание\",\n    CASE l.oper_status\n        WHEN 1 THEN 'up'\n        WHEN 2 THEN 'down'\n        WHEN 3 THEN 'testing'\n        WHEN 4 THEN 'unknown'\n        WHEN 5 THEN 'dormant'\n        WHEN 6 THEN 'notPresent'\n        WHEN 7 THEN 'lowerLayerDown'\n        ELSE 'n/a'\n    END AS \"Статус\",\n    l.in_bps AS \"Входящий, бит/с\",\n    l.out_bps AS \"Исходящий, бит/с\",\n    l.utilization_in_pct AS \"Вход, %\",\n    l.utilization_out_pct AS \"Выход, %\",\n    to_char(l.time AT TIME ZONE 'UTC', 'HH24:MI:SS') AS \"Время (UTC)\"\nFROM latest l\nJOIN interfaces i ON i.id = l.interface_id\nJOIN devices d ON d.id = i.device_id\nWHERE i.present = true\n  AND d.enabled = true\n  AND (${device:raw} = 0 OR i.device_id = ${device:raw})\nORDER BY\n    GREATEST(COALESCE(l.utilization_in_pct, 0), COALESCE(l.utilization_out_pct, 0)) DESC,\n    d.name,\n    i.name\nLIMIT 200"
+        }
+      ]
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "device",
+        "label": "Устройство",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "timescaledb"
+        },
+        "definition": "SELECT name AS __text, id AS __value FROM devices WHERE enabled = true ORDER BY name",
+        "query": "SELECT name AS __text, id AS __value FROM devices WHERE enabled = true ORDER BY name",
+        "refresh": 1,
+        "sort": 1,
+        "hide": 0,
+        "includeAll": true,
+        "allValue": "0",
+        "multi": false,
+        "regex": "",
+        "options": [],
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "skipUrlSync": false
+      }
+    ]
+  }
+}
