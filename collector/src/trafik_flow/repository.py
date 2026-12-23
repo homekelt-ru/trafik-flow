@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
@@ -100,6 +101,55 @@ SET protocol_version = COALESCE(EXCLUDED.protocol_version, flow_exporters.protoc
     last_error = COALESCE(EXCLUDED.last_error, flow_exporters.last_error),
     updated_at = now()
 """
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _safe_filter_text(value: str | None, max_length: int) -> str:
+    if not value:
+        return ""
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        # Управляющие символы и NUL недопустимы в текстовых параметрах psycopg.
+        return ""
+    return value.strip()[:max_length]
+
+
+def _normalize_ip_filter(value: str | None) -> str:
+    text = _safe_filter_text(value, 64)
+    if not text:
+        return ""
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        # Частичный адрес (например, 192.168.1.) ищем как подстроку.
+        return text
+
+
+def _flow_conditions(
+    since: datetime,
+    until: datetime,
+    src_ip: str | None,
+    dst_ip: str | None,
+    service: str | None,
+) -> tuple[str, list[Any]]:
+    clauses = ["time >= %s", "time <= %s"]
+    params: list[Any] = [since, until]
+    normalized_src = _normalize_ip_filter(src_ip)
+    if normalized_src:
+        clauses.append("host(src_ip) ILIKE %s")
+        params.append(f"%{_escape_like(normalized_src)}%")
+    normalized_dst = _normalize_ip_filter(dst_ip)
+    if normalized_dst:
+        clauses.append("host(dst_ip) ILIKE %s")
+        params.append(f"%{_escape_like(normalized_dst)}%")
+    cleaned_service = _safe_filter_text(service, 128)
+    if cleaned_service:
+        clauses.append("flow_service_name(protocol, src_port, dst_port) = %s")
+        params.append(cleaned_service)
+    return " AND ".join(clauses), params
+
 
 _MAX_ERROR_LENGTH = 1000
 
@@ -778,13 +828,20 @@ class Repository:
         ]
 
     async def get_flow_summary(
-        self, since: datetime, *, until: datetime | None = None
+        self,
+        since: datetime,
+        *,
+        until: datetime | None = None,
+        src_ip: str | None = None,
+        dst_ip: str | None = None,
+        service: str | None = None,
     ) -> dict[str, int]:
         if until is None:
             until = datetime.now(timezone.utc)
+        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
         async with await self._connect() as conn:
             cursor = await conn.execute(
-                """
+                f"""
                 SELECT
                     COALESCE(sum(bytes), 0)::bigint,
                     COALESCE(sum(packets), 0)::bigint,
@@ -794,9 +851,9 @@ class Repository:
                     count(DISTINCT protocol),
                     count(DISTINCT exporter_ip)
                 FROM flow_records
-                WHERE time >= %s AND time <= %s
+                WHERE {where}
                 """,
-                (since, until),
+                params,
             )
             row = await cursor.fetchone()
         assert row is not None
@@ -816,11 +873,15 @@ class Repository:
         bucket_seconds: int,
         *,
         until: datetime | None = None,
+        src_ip: str | None = None,
+        dst_ip: str | None = None,
+        service: str | None = None,
     ) -> list[dict[str, Any]]:
         if until is None:
             until = datetime.now(timezone.utc)
         # bucket_seconds формируется маршрутом из фиксированного набора значений.
         interval = f"{int(bucket_seconds)} seconds"
+        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
         async with await self._connect() as conn:
             cursor = await conn.execute(
                 f"""
@@ -830,11 +891,11 @@ class Repository:
                     sum(bytes)::bigint,
                     sum(packets)::bigint
                 FROM flow_records
-                WHERE time >= %s AND time <= %s
+                WHERE {where}
                 GROUP BY bucket, protocol
                 ORDER BY bucket, protocol
                 """,
-                (since, until),
+                params,
             )
             rows = await cursor.fetchall()
         return [
@@ -848,13 +909,20 @@ class Repository:
         ]
 
     async def get_flow_protocols(
-        self, since: datetime, *, until: datetime | None = None
+        self,
+        since: datetime,
+        *,
+        until: datetime | None = None,
+        src_ip: str | None = None,
+        dst_ip: str | None = None,
+        service: str | None = None,
     ) -> list[dict[str, Any]]:
         if until is None:
             until = datetime.now(timezone.utc)
+        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
         async with await self._connect() as conn:
             cursor = await conn.execute(
-                """
+                f"""
                 SELECT
                     protocol,
                     flow_protocol_name(protocol),
@@ -864,11 +932,11 @@ class Repository:
                     count(DISTINCT src_ip),
                     count(DISTINCT dst_ip)
                 FROM flow_records
-                WHERE time >= %s AND time <= %s
+                WHERE {where}
                 GROUP BY protocol
                 ORDER BY sum(bytes) DESC, protocol
                 """,
-                (since, until),
+                params,
             )
             rows = await cursor.fetchall()
         return [
@@ -884,28 +952,98 @@ class Repository:
             for row in rows
         ]
 
+    async def get_flow_services(
+        self,
+        since: datetime,
+        *,
+        until: datetime | None = None,
+        src_ip: str | None = None,
+        dst_ip: str | None = None,
+        service: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        if until is None:
+            until = datetime.now(timezone.utc)
+        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
+        async with await self._connect() as conn:
+            cursor = await conn.execute(
+                f"""
+                SELECT
+                    flow_service_name(protocol, src_port, dst_port),
+                    sum(bytes)::bigint,
+                    sum(packets)::bigint,
+                    sum(flows)::bigint,
+                    count(DISTINCT src_ip),
+                    count(DISTINCT dst_ip)
+                FROM flow_records
+                WHERE {where}
+                GROUP BY flow_service_name(protocol, src_port, dst_port)
+                ORDER BY sum(bytes) DESC, 1
+                LIMIT %s
+                """,
+                [*params, limit],
+            )
+            rows = await cursor.fetchall()
+        return [
+            {
+                "name": row[0],
+                "bytes": int(row[1]),
+                "packets": int(row[2]),
+                "flows": int(row[3]),
+                "sources": int(row[4]),
+                "destinations": int(row[5]),
+            }
+            for row in rows
+        ]
+
+    async def get_flow_service_options(
+        self,
+        since: datetime,
+        *,
+        until: datetime | None = None,
+    ) -> list[str]:
+        if until is None:
+            until = datetime.now(timezone.utc)
+        async with await self._connect() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT DISTINCT flow_service_name(protocol, src_port, dst_port) AS service
+                FROM flow_records
+                WHERE time >= %s AND time <= %s
+                ORDER BY service
+                LIMIT 200
+                """,
+                (since, until),
+            )
+            rows = await cursor.fetchall()
+        return [str(row[0]) for row in rows if row[0]]
+
     async def get_top_flow_sources(
         self,
         since: datetime,
         limit: int = 15,
         *,
         until: datetime | None = None,
+        src_ip: str | None = None,
+        dst_ip: str | None = None,
+        service: str | None = None,
     ) -> list[dict[str, Any]]:
         if until is None:
             until = datetime.now(timezone.utc)
+        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
         async with await self._connect() as conn:
             cursor = await conn.execute(
-                """
+                f"""
                 SELECT
                     host(src_ip), sum(bytes)::bigint, sum(packets)::bigint,
                     sum(flows)::bigint, count(DISTINCT dst_ip)
                 FROM flow_records
-                WHERE time >= %s AND time <= %s
+                WHERE {where}
                 GROUP BY src_ip
                 ORDER BY sum(bytes) DESC, host(src_ip)
                 LIMIT %s
                 """,
-                (since, until, limit),
+                [*params, limit],
             )
             rows = await cursor.fetchall()
         return [
@@ -925,22 +1063,26 @@ class Repository:
         limit: int = 15,
         *,
         until: datetime | None = None,
+        src_ip: str | None = None,
+        dst_ip: str | None = None,
+        service: str | None = None,
     ) -> list[dict[str, Any]]:
         if until is None:
             until = datetime.now(timezone.utc)
+        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
         async with await self._connect() as conn:
             cursor = await conn.execute(
-                """
+                f"""
                 SELECT
                     host(dst_ip), sum(bytes)::bigint, sum(packets)::bigint,
                     sum(flows)::bigint, count(DISTINCT src_ip)
                 FROM flow_records
-                WHERE time >= %s AND time <= %s
+                WHERE {where}
                 GROUP BY dst_ip
                 ORDER BY sum(bytes) DESC, host(dst_ip)
                 LIMIT %s
                 """,
-                (since, until, limit),
+                [*params, limit],
             )
             rows = await cursor.fetchall()
         return [
@@ -960,24 +1102,31 @@ class Repository:
         limit: int = 50,
         *,
         until: datetime | None = None,
+        src_ip: str | None = None,
+        dst_ip: str | None = None,
+        service: str | None = None,
     ) -> list[dict[str, Any]]:
         if until is None:
             until = datetime.now(timezone.utc)
+        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
         async with await self._connect() as conn:
             cursor = await conn.execute(
-                """
+                f"""
                 SELECT
                     host(src_ip), host(dst_ip), protocol,
                     flow_protocol_name(protocol),
+                    flow_service_name(protocol, src_port, dst_port),
                     src_port, dst_port,
                     sum(bytes)::bigint, sum(packets)::bigint, sum(flows)::bigint
                 FROM flow_records
-                WHERE time >= %s AND time <= %s
-                GROUP BY src_ip, dst_ip, protocol, src_port, dst_port
+                WHERE {where}
+                GROUP BY
+                    src_ip, dst_ip, protocol, src_port, dst_port,
+                    flow_service_name(protocol, src_port, dst_port)
                 ORDER BY sum(bytes) DESC
                 LIMIT %s
                 """,
-                (since, until, limit),
+                [*params, limit],
             )
             rows = await cursor.fetchall()
         return [
@@ -986,11 +1135,12 @@ class Repository:
                 "dst_ip": row[1],
                 "protocol": int(row[2]),
                 "protocol_name": row[3],
-                "src_port": row[4],
-                "dst_port": row[5],
-                "bytes": int(row[6]),
-                "packets": int(row[7]),
-                "flows": int(row[8]),
+                "service": row[4],
+                "src_port": row[5],
+                "dst_port": row[6],
+                "bytes": int(row[7]),
+                "packets": int(row[8]),
+                "flows": int(row[9]),
             }
             for row in rows
         ]
@@ -1001,23 +1151,28 @@ class Repository:
         limit: int = 20,
         *,
         until: datetime | None = None,
+        src_ip: str | None = None,
+        dst_ip: str | None = None,
+        service: str | None = None,
     ) -> list[dict[str, Any]]:
         if until is None:
             until = datetime.now(timezone.utc)
+        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
         async with await self._connect() as conn:
             cursor = await conn.execute(
-                """
+                f"""
                 SELECT
                     dst_port, protocol, flow_protocol_name(protocol),
+                    flow_service_name(protocol, src_port, dst_port),
                     sum(bytes)::bigint, sum(packets)::bigint,
                     count(DISTINCT src_ip)
                 FROM flow_records
-                WHERE time >= %s AND time <= %s
-                GROUP BY dst_port, protocol
+                WHERE {where}
+                GROUP BY dst_port, protocol, flow_service_name(protocol, src_port, dst_port)
                 ORDER BY sum(bytes) DESC
                 LIMIT %s
                 """,
-                (since, until, limit),
+                [*params, limit],
             )
             rows = await cursor.fetchall()
         return [
@@ -1025,9 +1180,10 @@ class Repository:
                 "dst_port": row[0],
                 "protocol": int(row[1]),
                 "protocol_name": row[2],
-                "bytes": int(row[3]),
-                "packets": int(row[4]),
-                "sources": int(row[5]),
+                "service": row[3],
+                "bytes": int(row[4]),
+                "packets": int(row[5]),
+                "sources": int(row[6]),
             }
             for row in rows
         ]

@@ -4,18 +4,53 @@
 <div class="page-head">
   <div>
     <h1>Анализ потоков</h1>
-    <p class="lede">NetFlow v5, NetFlow v9 и IPFIX по UDP на порту <strong>{{ flow_port }}</strong>: разбор по протоколам, источникам, назначениям, портам и диалогам.</p>
+    <p class="lede">NetFlow v5, NetFlow v9 и IPFIX по UDP на порту <strong>{{ flow_port }}</strong>: разбор по службам, протоколам, источникам, назначениям, портам и диалогам.</p>
   </div>
-  <form method="get" action="/flows" class="inline-period">
-    <label for="flow-period" class="sr-only">Период</label>
-    <select id="flow-period" class="input" name="period">
+</div>
+
+<form method="get" action="/flows" class="filter-bar filter-bar--flows" aria-label="Фильтры потоков">
+  <label class="filter-field filter-field--period">
+    <span>Период</span>
+    <select class="input" name="period">
       {% for p in periods %}
       <option value="{{ p.key }}"{% if p.active %} selected{% endif %}>{{ p.label }}</option>
       {% endfor %}
     </select>
-    <button class="btn btn--ghost btn--sm" type="submit">Показать</button>
-  </form>
+  </label>
+  <label class="filter-field filter-field--service">
+    <span>Служба</span>
+    <select class="input" name="service">
+      <option value="">Все службы</option>
+      {% for s in service_options %}
+      <option value="{{ s }}"{% if s == filters.service %} selected{% endif %}>{{ s }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="filter-field filter-field--ip">
+    <span>IP источника</span>
+    <input class="input input--mono" type="text" name="src_ip" value="{{ filters.src_ip }}"
+           placeholder="например, 192.168.1." maxlength="64" autocomplete="off" spellcheck="false" autocapitalize="off">
+  </label>
+  <label class="filter-field filter-field--ip">
+    <span>IP назначения</span>
+    <input class="input input--mono" type="text" name="dst_ip" value="{{ filters.dst_ip }}"
+           placeholder="например, 10.0.0.5" maxlength="64" autocomplete="off" spellcheck="false" autocapitalize="off">
+  </label>
+  <div class="filter-actions">
+    <button class="btn btn--primary" type="submit">Применить</button>
+    <a class="btn btn--ghost" href="/flows?period={{ period }}">Сбросить</a>
+  </div>
+</form>
+
+{% if has_filters %}
+<div class="filter-active" role="status">
+  <span class="filter-active__label">Активные фильтры:</span>
+  {% if filters.service %}<span class="filter-chip">Служба: {{ filters.service }}</span>{% endif %}
+  {% if filters.src_ip %}<span class="filter-chip">Источник: {{ filters.src_ip }}</span>{% endif %}
+  {% if filters.dst_ip %}<span class="filter-chip">Назначение: {{ filters.dst_ip }}</span>{% endif %}
+  <a href="/flows?period={{ period }}">сбросить</a>
 </div>
+{% endif %}
 
 <section class="stat-grid stat-grid--six" aria-label="Сводка по потокам">
   <article class="stat-card">
@@ -52,16 +87,57 @@
 
 {% if not has_data %}
 <section class="empty-state">
+  {% if has_filters and has_period_data %}
+  <h2>По выбранным фильтрам потоков нет</h2>
+  <p>Попробуйте изменить IP-адрес или службу либо сбросьте фильтры. Данные за выбранный период {{ period_label }} есть, но ни одна запись не подошла под условия.</p>
+  <a class="btn btn--primary" href="/flows?period={{ period }}">Сбросить фильтры</a>
+  {% elif has_filters %}
+  <h2>Потоков за период {{ period_label }} нет</h2>
+  <p>За выбранный период записей ещё нет. Проверьте поступление NetFlow/IPFIX и сбросьте фильтры.</p>
+  <a class="btn btn--primary" href="/flows?period={{ period }}">Сбросить фильтры</a>
+  {% else %}
   <h2>Потоков за период {{ period_label }} нет</h2>
   <p>Настройте на роутере экспорт NetFlow/IPFIX на адрес <code>&lt;IP-сервера&gt;:{{ flow_port }}</code> (UDP), выберите интерфейс с трафиком и подождите 15–30 секунд — MikroTik отправляет записи после inactive/active timeout.</p>
   <p class="empty-state__hint">MikroTik: <strong>IP → Traffic Flow</strong>, Enabled, интерфейс, вкладка Targets: адрес сервера, порт {{ flow_port }}, Version 9. Cisco: <code>ip flow-export destination &lt;IP&gt; {{ flow_port }}</code> и <code>ip flow-export version 9</code>.</p>
+  {% endif %}
 </section>
 {% else %}
+<section class="panel" aria-labelledby="flow-services">
+  <div class="panel__head">
+    <div>
+      <h2 id="flow-services">Службы</h2>
+      <p>Сортировка по объёму трафика. Служба определяется по транспортному протоколу и портам: SIP (5060/5061), HTTPS (443/8443), SMTP (25/465/587), IMAP (143/993), DNS, SSH и др.{% if has_filters %} Показаны данные с учётом фильтров.{% endif %}</p>
+    </div>
+  </div>
+  <div class="split-layout">
+    <div class="chart-box">{{ service_chart }}</div>
+    <div class="table-wrap">
+      <table class="data-table data-table--compact">
+        <thead>
+          <tr><th>Служба</th><th>Объём</th><th>Доля</th><th>Пакетов</th><th>Источников</th><th>Назначений</th></tr>
+        </thead>
+        <tbody>
+          {% for row in service_rows %}
+          <tr>
+            <td><strong>{{ row.name }}</strong></td>
+            <td class="mono">{{ row.bytes_text }}</td>
+            <td class="mono">{{ row.share_pct|format_percent }}</td>
+            <td class="mono">{{ row.packets_text }}</td>
+            <td class="mono">{{ row.sources }}</td>
+            <td class="mono">{{ row.destinations }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
 <section class="panel">
   <div class="panel__head">
     <div>
-      <h2>Трафик по протоколам</h2>
-      <p>Скорость по протоколам за {{ period_label }} (окно {{ bucket_seconds }} с). Наведите на график, чтобы увидеть значения в легенде.</p>
+      <h2>Динамика по протоколам</h2>
+      <p>Скорость по L3-протоколам за {{ period_label }} (окно {{ bucket_seconds }} с).{% if has_filters %} Только записи, подходящие под фильтры.{% endif %}</p>
     </div>
   </div>
   <div class="chart-box">{{ flow_chart }}</div>
@@ -101,19 +177,20 @@
     <div class="panel__head">
       <div>
         <h2>Порты назначения</h2>
-        <p>Куда идёт трафик: порт назначения и транспортный протокол.</p>
+        <p>Куда идёт трафик: порт назначения, служба и транспортный протокол.</p>
       </div>
     </div>
     <div class="chart-box">{{ port_chart }}</div>
     <div class="table-wrap">
       <table class="data-table data-table--compact">
         <thead>
-          <tr><th>Порт</th><th>Протокол</th><th>Объём</th><th>Пакетов</th><th>Источников</th></tr>
+          <tr><th>Порт</th><th>Служба</th><th>Протокол</th><th>Объём</th><th>Пакетов</th><th>Источников</th></tr>
         </thead>
         <tbody>
           {% for row in port_rows %}
           <tr>
             <td class="mono">{{ row.dst_port if row.dst_port is not none else '—' }}</td>
+            <td>{{ row.service }}</td>
             <td>{{ row.protocol_name }}</td>
             <td class="mono">{{ row.bytes_text }}</td>
             <td class="mono">{{ row.packets_text }}</td>
@@ -182,7 +259,7 @@
   <div class="panel__head">
     <div>
       <h2>Топ диалогов</h2>
-      <p>Крупнейшие пары «источник → назначение» с портами и протоколом.</p>
+      <p>Крупнейшие пары «источник → назначение» с портами, службой и протоколом.</p>
     </div>
   </div>
   <div class="table-wrap">
@@ -193,6 +270,7 @@
           <th>Порт</th>
           <th>Назначение</th>
           <th>Порт</th>
+          <th>Служба</th>
           <th>Протокол</th>
           <th>Объём</th>
           <th>Пакетов</th>
@@ -206,6 +284,7 @@
           <td class="mono">{{ row.src_port if row.src_port is not none else '—' }}</td>
           <td class="mono">{{ row.dst_ip }}</td>
           <td class="mono">{{ row.dst_port if row.dst_port is not none else '—' }}</td>
+          <td>{{ row.service }}</td>
           <td>{{ row.protocol_name }}</td>
           <td class="mono">{{ row.bytes_text }}</td>
           <td class="mono">{{ row.packets_text }}</td>

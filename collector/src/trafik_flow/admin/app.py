@@ -21,6 +21,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
+from ..charts import format_bits, format_bytes, format_number, format_percent
 from ..config import AppConfig, ConfigError, DatabaseSettings, DeviceConfig
 from ..crypto import SecretCipher
 from ..device_store import (
@@ -32,7 +33,6 @@ from ..device_store import (
     VersionConflictError,
     stored_to_config,
 )
-from ..charts import format_bits, format_bytes, format_number, format_percent
 from ..logging_config import configure_logging
 from ..models import FetchResult
 from ..repository import Repository
@@ -374,10 +374,18 @@ def create_app(
     async def flows_page(
         request: Request,
         period: str | None = None,
+        src_ip: str | None = None,
+        dst_ip: str | None = None,
+        service: str | None = None,
         user: str = Depends(require_user),
     ) -> HTMLResponse:
         context = await build_flow_context(
-            repository, period, flow_port=os.environ.get("FLOW_PORT", "2055")
+            repository,
+            period,
+            flow_port=os.environ.get("FLOW_PORT", "2055"),
+            src_ip=src_ip,
+            dst_ip=dst_ip,
+            service=service,
         )
         return render(request, "flows.html", context)
 

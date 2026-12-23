@@ -1702,3 +1702,102 @@ textarea {
     font-size: 13px;
   }
 }
+
+/* --- Фильтры и службы на странице потоков --- */
+
+.filter-bar--flows {
+  align-items: flex-end;
+  margin-bottom: 4px;
+}
+
+.filter-field--service {
+  flex: 0 1 210px;
+  min-width: 180px;
+}
+
+.filter-field--ip {
+  flex: 1 1 210px;
+  min-width: 190px;
+}
+
+.filter-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 1px;
+  flex: 0 0 auto;
+}
+
+.filter-active {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+
+.filter-active__label {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border: 1px solid #c5d6e5;
+  border-radius: 999px;
+  background: var(--blue-soft);
+  color: var(--blue-deep);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.filter-active a {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.split-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  align-items: start;
+}
+
+.split-layout > .chart-box {
+  border-right: 1px solid var(--line);
+}
+
+.split-layout > .table-wrap {
+  min-width: 0;
+}
+
+@media (max-width: 980px) {
+  .split-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .split-layout > .chart-box {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+}
+
+@media (max-width: 560px) {
+  .filter-field--service,
+  .filter-field--ip {
+    flex-basis: 100%;
+    min-width: 0;
+  }
+
+  .filter-actions {
+    flex-basis: 100%;
+  }
+
+  .filter-actions .btn {
+    flex: 1 1 auto;
+  }
+}

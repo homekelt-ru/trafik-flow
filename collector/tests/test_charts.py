@@ -70,7 +70,11 @@ def test_bar_chart_and_downsample() -> None:
 
 class _FakeFlowRepo:
     async def get_flow_summary(
-        self, since: datetime, *, until: datetime | None = None
+        self,
+        since: datetime,
+        *,
+        until: datetime | None = None,
+        **filters: Any,
     ) -> dict[str, int]:
         return {
             "bytes": 2048,
@@ -88,6 +92,7 @@ class _FakeFlowRepo:
         bucket_seconds: int,
         *,
         until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         # Есть пропуск во второй корзине — график должен достроить нулевую точку.
         now = datetime.now(timezone.utc)
@@ -104,7 +109,11 @@ class _FakeFlowRepo:
         ]
 
     async def get_flow_protocols(
-        self, since: datetime, *, until: datetime | None = None
+        self,
+        since: datetime,
+        *,
+        until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         return [
             {
@@ -127,12 +136,49 @@ class _FakeFlowRepo:
             },
         ]
 
+    async def get_flow_services(
+        self,
+        since: datetime,
+        *,
+        until: datetime | None = None,
+        limit: int = 50,
+        **filters: Any,
+    ) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": "HTTPS",
+                "bytes": 1536,
+                "packets": 15,
+                "flows": 2,
+                "sources": 1,
+                "destinations": 2,
+            },
+            {
+                "name": "SIP",
+                "bytes": 512,
+                "packets": 5,
+                "flows": 1,
+                "sources": 1,
+                "destinations": 1,
+            },
+        ]
+
+    async def get_flow_service_options(
+        self,
+        since: datetime,
+        *,
+        until: datetime | None = None,
+        **filters: Any,
+    ) -> list[str]:
+        return ["HTTPS", "SIP", "Другое (TCP)"]
+
     async def get_top_flow_sources(
         self,
         since: datetime,
         limit: int = 15,
         *,
         until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         return [{"ip": "10.0.0.1", "bytes": 2048, "packets": 20, "flows": 3, "destinations": 2}]
 
@@ -142,6 +188,7 @@ class _FakeFlowRepo:
         limit: int = 15,
         *,
         until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         return [{"ip": "10.0.0.2", "bytes": 2048, "packets": 20, "flows": 3, "sources": 1}]
 
@@ -151,6 +198,7 @@ class _FakeFlowRepo:
         limit: int = 50,
         *,
         until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         return [
             {
@@ -158,6 +206,7 @@ class _FakeFlowRepo:
                 "dst_ip": "10.0.0.2",
                 "protocol": 6,
                 "protocol_name": "TCP",
+                "service": "HTTPS",
                 "src_port": 12345,
                 "dst_port": 443,
                 "bytes": 2048,
@@ -172,12 +221,14 @@ class _FakeFlowRepo:
         limit: int = 20,
         *,
         until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         return [
             {
                 "dst_port": 443,
                 "protocol": 6,
                 "protocol_name": "TCP",
+                "service": "HTTPS",
                 "bytes": 2048,
                 "packets": 20,
                 "sources": 1,
@@ -209,6 +260,12 @@ async def test_build_flow_context() -> None:
     assert context["summary"]["bytes_text"] == "2.0 КиБ"
     assert context["protocol_rows"][0]["name"] == "TCP"
     assert context["protocol_rows"][0]["share_pct"] == 75.0
+    assert context["service_rows"][0]["name"] == "HTTPS"
+    assert context["service_rows"][0]["share_pct"] == 75.0
+    assert "HTTPS" in str(context["service_chart"])
+    assert "SIP" in context["service_options"]
+    assert context["filters"] == {"src_ip": "", "dst_ip": "", "service": ""}
+    assert context["has_filters"] is False
     flow_chart = str(context["flow_chart"])
     assert "TCP" in flow_chart
     # Пропущенная минутная корзина заполнена нулём: путь содержит все 61 точку
@@ -217,6 +274,24 @@ async def test_build_flow_context() -> None:
     assert "<svg" in str(context["source_chart"])
     assert context["exporters"][0]["protocol_label"] == "NetFlow v9"
     assert context["conversation_rows"][0]["dst_port"] == 443
+    assert context["conversation_rows"][0]["service"] == "HTTPS"
+    assert context["port_rows"][0]["service"] == "HTTPS"
+
+    filtered = await build_flow_context(
+        _FakeFlowRepo(),  # type: ignore[arg-type]
+        "1h",
+        flow_port="2055",
+        src_ip=" 10.0.0. ",
+        dst_ip="10.0.0.2",
+        service="IMAP",
+    )
+    assert filtered["filters"] == {
+        "src_ip": "10.0.0.",
+        "dst_ip": "10.0.0.2",
+        "service": "IMAP",
+    }
+    assert filtered["has_filters"] is True
+    assert "IMAP" in filtered["service_options"]
 
 
 class _FakeTrafficRepo:
@@ -273,7 +348,11 @@ class _FakeTrafficRepo:
 
 class _ZeroBytesFlowRepo(_FakeFlowRepo):
     async def get_flow_summary(
-        self, since: datetime, *, until: datetime | None = None
+        self,
+        since: datetime,
+        *,
+        until: datetime | None = None,
+        **filters: Any,
     ) -> dict[str, int]:
         return {
             "bytes": 0,
@@ -291,11 +370,16 @@ class _ZeroBytesFlowRepo(_FakeFlowRepo):
         bucket_seconds: int,
         *,
         until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         return [{"time": datetime.now(timezone.utc), "protocol": 6, "bytes": 0, "packets": 5}]
 
     async def get_flow_protocols(
-        self, since: datetime, *, until: datetime | None = None
+        self,
+        since: datetime,
+        *,
+        until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         return [
             {
@@ -315,6 +399,7 @@ class _ZeroBytesFlowRepo(_FakeFlowRepo):
         limit: int = 15,
         *,
         until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         return [{"ip": "10.0.0.1", "bytes": 0, "packets": 5, "flows": 1, "destinations": 1}]
 
@@ -324,6 +409,7 @@ class _ZeroBytesFlowRepo(_FakeFlowRepo):
         limit: int = 15,
         *,
         until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         return [{"ip": "10.0.0.2", "bytes": 0, "packets": 5, "flows": 1, "sources": 1}]
 

@@ -419,7 +419,11 @@ class InMemoryRepository:
         return []
 
     async def get_flow_summary(
-        self, since: datetime, *, until: datetime | None = None
+        self,
+        since: datetime,
+        *,
+        until: datetime | None = None,
+        **filters: Any,
     ) -> dict[str, int]:
         return {
             "bytes": 0,
@@ -437,12 +441,32 @@ class InMemoryRepository:
         bucket_seconds: int,
         *,
         until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         return []
 
     async def get_flow_protocols(
-        self, since: datetime, *, until: datetime | None = None
+        self,
+        since: datetime,
+        *,
+        until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
+        return []
+
+    async def get_flow_services(
+        self,
+        since: datetime,
+        *,
+        until: datetime | None = None,
+        limit: int = 50,
+        **filters: Any,
+    ) -> list[dict[str, Any]]:
+        return []
+
+    async def get_flow_service_options(
+        self, since: datetime, *, until: datetime | None = None
+    ) -> list[str]:
         return []
 
     async def get_top_flow_sources(
@@ -451,6 +475,7 @@ class InMemoryRepository:
         limit: int = 15,
         *,
         until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         return []
 
@@ -460,6 +485,7 @@ class InMemoryRepository:
         limit: int = 15,
         *,
         until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         return []
 
@@ -469,6 +495,7 @@ class InMemoryRepository:
         limit: int = 50,
         *,
         until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         return []
 
@@ -478,5 +505,6 @@ class InMemoryRepository:
         limit: int = 20,
         *,
         until: datetime | None = None,
+        **filters: Any,
     ) -> list[dict[str, Any]]:
         return []

@@ -643,6 +643,45 @@ async def test_flow_records_exporters_and_analytics_queries() -> None:
             packets=3,
             flows=1,
         ),
+        FlowRecord(
+            timestamp=now,
+            exporter="192.0.2.1",
+            exporter_id=42,
+            src_ip="10.0.0.5",
+            dst_ip="10.0.0.6",
+            protocol=17,
+            src_port=5060,
+            dst_port=5060,
+            bytes=200,
+            packets=2,
+            flows=1,
+        ),
+        FlowRecord(
+            timestamp=now,
+            exporter="192.0.2.1",
+            exporter_id=42,
+            src_ip="10.0.0.7",
+            dst_ip="10.0.0.8",
+            protocol=6,
+            src_port=40000,
+            dst_port=587,
+            bytes=400,
+            packets=4,
+            flows=1,
+        ),
+        FlowRecord(
+            timestamp=now,
+            exporter="192.0.2.1",
+            exporter_id=42,
+            src_ip="10.0.0.9",
+            dst_ip="10.0.0.10",
+            protocol=6,
+            src_port=50000,
+            dst_port=993,
+            bytes=600,
+            packets=6,
+            flows=1,
+        ),
     ]
     await repo.save_flow_batch(
         flows,
@@ -702,10 +741,16 @@ async def test_flow_records_exporters_and_analytics_queries() -> None:
     )
 
     with _connect() as conn:
-        assert conn.execute("SELECT count(*) FROM flow_records").fetchone() == (4,)
+        assert conn.execute("SELECT count(*) FROM flow_records").fetchone() == (7,)
         assert conn.execute(
             "SELECT flow_protocol_name(6), flow_protocol_name(17)"
         ).fetchone() == ("TCP", "UDP")
+        assert conn.execute(
+            "SELECT flow_service_name(6, 50000, 993), "
+            "flow_service_name(17, 5060, 5060), "
+            "flow_service_name(6, 40000, 587), "
+            "flow_service_name(6, 443, 50000)"
+        ).fetchone() == ("IMAP", "SIP", "SMTP", "HTTPS")
 
     exporters = await repo.list_flow_exporters(limit=10)
     assert len(exporters) == 2
@@ -723,27 +768,62 @@ async def test_flow_records_exporters_and_analytics_queries() -> None:
     assert exporter.last_seen_at == now + timedelta(seconds=10)
 
     since = now - timedelta(minutes=5)
-    summary = await repo.get_flow_summary(since, until=now + timedelta(minutes=1))
+    until = now + timedelta(minutes=1)
+    summary = await repo.get_flow_summary(since, until=until)
     assert summary == {
-        "bytes": 1800,
-        "packets": 18,
-        "flows": 4,
-        "sources": 2,
-        "destinations": 2,
+        "bytes": 3000,
+        "packets": 30,
+        "flows": 7,
+        "sources": 5,
+        "destinations": 5,
         "protocols": 2,
         "exporters": 1,
     }
-    protocols = await repo.get_flow_protocols(since)
+    protocols = await repo.get_flow_protocols(since, until=until)
     assert protocols[0]["name"] == "TCP"
-    assert protocols[0]["bytes"] == 1500
-    assert protocols[0]["flows"] == 3
+    assert protocols[0]["bytes"] == 2500
+    assert protocols[0]["flows"] == 5
     assert protocols[1]["name"] == "UDP"
+    assert protocols[1]["bytes"] == 500
 
-    timeseries = await repo.get_flow_timeseries(since, 60)
-    assert sum(point["bytes"] for point in timeseries) == 1800
+    services = await repo.get_flow_services(since, until=until)
+    services_by_name = {row["name"]: row for row in services}
+    assert services_by_name["HTTPS"]["bytes"] == 1500
+    assert services_by_name["IMAP"]["bytes"] == 600
+    assert services_by_name["SMTP"]["bytes"] == 400
+    assert services_by_name["DNS"]["bytes"] == 300
+    assert services_by_name["SIP"]["bytes"] == 200
+    options = await repo.get_flow_service_options(since, until=until)
+    assert {"SIP", "HTTPS", "SMTP", "IMAP", "DNS"} <= set(options)
+
+    # Фильтры по службе и IP источника/назначения применяются ко всем запросам.
+    sip_summary = await repo.get_flow_summary(since, until=until, service="SIP")
+    assert sip_summary["bytes"] == 200
+    assert sip_summary["flows"] == 1
+    https_summary = await repo.get_flow_summary(since, until=until, service="HTTPS")
+    assert https_summary["bytes"] == 1500
+    source_summary = await repo.get_flow_summary(since, until=until, src_ip="10.0.0.7")
+    assert source_summary["bytes"] == 400
+    source_summary_partial = await repo.get_flow_summary(
+        since, until=until, src_ip="10.0.0."
+    )
+    assert source_summary_partial["bytes"] == 3000
+    dest_summary = await repo.get_flow_summary(since, until=until, dst_ip="10.0.0.8")
+    assert dest_summary["bytes"] == 400
+    combo_summary = await repo.get_flow_summary(
+        since, until=until, src_ip="10.0.0.7", dst_ip="10.0.0.8", service="SMTP"
+    )
+    assert combo_summary["bytes"] == 400
+    empty_summary = await repo.get_flow_summary(since, until=until, service="IMAP", dst_ip="10.0.0.8")
+    assert empty_summary["bytes"] == 0
+    filtered_services = await repo.get_flow_services(since, until=until, service="SIP")
+    assert [row["name"] for row in filtered_services] == ["SIP"]
+
+    timeseries = await repo.get_flow_timeseries(since, 60, until=until)
+    assert sum(point["bytes"] for point in timeseries) == 3000
     assert {point["protocol"] for point in timeseries} == {6, 17}
 
-    sources = await repo.get_top_flow_sources(since)
+    sources = await repo.get_top_flow_sources(since, until=until)
     assert sources[0] == {
         "ip": "10.0.0.1",
         "bytes": 1500,
@@ -751,25 +831,94 @@ async def test_flow_records_exporters_and_analytics_queries() -> None:
         "flows": 3,
         "destinations": 1,
     }
-    destinations = await repo.get_top_flow_destinations(since)
+    destinations = await repo.get_top_flow_destinations(since, until=until)
     assert destinations[0]["ip"] == "10.0.0.2"
     assert destinations[0]["bytes"] == 1500
-    conversations = await repo.get_top_flow_conversations(since)
+    conversations = await repo.get_top_flow_conversations(since, until=until)
     assert conversations[0]["src_ip"] == "10.0.0.1"
     assert conversations[0]["dst_ip"] == "10.0.0.2"
     assert conversations[0]["protocol_name"] == "TCP"
+    assert conversations[0]["service"] == "HTTPS"
     assert conversations[0]["dst_port"] == 443
     assert conversations[0]["bytes"] == 1500
-    ports = await repo.get_top_flow_ports(since)
+    filtered_conversations = await repo.get_top_flow_conversations(
+        since, until=until, service="SMTP"
+    )
+    assert len(filtered_conversations) == 1
+    assert filtered_conversations[0]["service"] == "SMTP"
+    ports = await repo.get_top_flow_ports(since, until=until)
     assert ports[0]["dst_port"] == 443
+    assert ports[0]["service"] == "HTTPS"
     assert ports[0]["protocol_name"] == "TCP"
     assert ports[0]["bytes"] == 1500
+    imap_port = next(row for row in ports if row["dst_port"] == 993)
+    assert imap_port["service"] == "IMAP"
     assert len(await repo.list_flow_exporters(limit=1)) == 1
 
     removed = await repo.prune_flow_exporters(now - timedelta(days=30))
     assert removed == 1
     remaining = await repo.list_flow_exporters()
     assert [item.exporter for item in remaining] == ["192.0.2.1"]
+
+
+async def test_flow_service_reverse_ports_and_ipv6_search() -> None:
+    repo = _repo()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    # Обратный трафик HTTPS: 443 — это порт источника, а не назначения.
+    await repo.save_flow_batch(
+        [
+            FlowRecord(
+                timestamp=now,
+                exporter="192.0.2.1",
+                exporter_id=1,
+                src_ip="10.0.0.1",
+                dst_ip="10.0.0.2",
+                protocol=6,
+                src_port=443,
+                dst_port=50000,
+                bytes=300,
+                packets=3,
+                flows=1,
+            ),
+            FlowRecord(
+                timestamp=now,
+                exporter="192.0.2.1",
+                exporter_id=1,
+                src_ip="2001:db8::1",
+                dst_ip="2001:db8::2",
+                protocol=6,
+                src_port=40000,
+                dst_port=443,
+                bytes=500,
+                packets=5,
+                flows=1,
+            ),
+        ],
+        [],
+    )
+    since = now - timedelta(minutes=5)
+    until = now + timedelta(minutes=1)
+
+    https_summary = await repo.get_flow_summary(since, until=until, service="HTTPS")
+    assert https_summary["bytes"] == 800
+    assert https_summary["flows"] == 2
+
+    ports = await repo.get_top_flow_ports(since, until=until, service="HTTPS")
+    by_dst = {row["dst_port"]: row for row in ports}
+    assert by_dst[50000]["service"] == "HTTPS"
+    assert by_dst[443]["service"] == "HTTPS"
+
+    # Полный IPv6 в развёрнутой записи должен находиться независимо от сжатия.
+    full_ipv6 = await repo.get_flow_summary(
+        since, until=until, src_ip="2001:0db8:0:0:0:0:0:1"
+    )
+    assert full_ipv6["bytes"] == 500
+    partial_ipv6 = await repo.get_flow_summary(since, until=until, dst_ip="2001:db8:")
+    assert partial_ipv6["bytes"] == 500
+
+    # Управляющие символы в фильтрах не должны ломать SQL-запросы.
+    safe = await repo.get_flow_summary(since, until=until, src_ip="\x00", service="\x00")
+    assert safe["bytes"] == 800
 
 
 async def test_interface_analytics_queries() -> None:

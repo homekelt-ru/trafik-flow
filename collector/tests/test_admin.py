@@ -182,6 +182,23 @@ def test_dashboard_pages_require_login_and_render() -> None:
     assert flows_with_period.status_code == 200
     assert "за 24 часа" in flows_with_period.text
 
+    filtered = client.get(
+        "/flows?period=24h&src_ip=10.0.0.&dst_ip=10.0.0.2&service=HTTPS"
+    )
+    assert filtered.status_code == 200
+    assert 'name="src_ip" value="10.0.0."' in filtered.text
+    assert 'name="dst_ip" value="10.0.0.2"' in filtered.text
+    assert "Активные фильтры" in filtered.text
+    assert "Служба: HTTPS" in filtered.text
+    assert "<option value=\"HTTPS\" selected>" in filtered.text
+    # В пустой БД нельзя утверждать, что данные за период есть, но не подошли под фильтр.
+    assert "Данные за выбранный период" not in filtered.text
+
+    # NUL и управляющие символы в query-параметрах не должны приводить к 500.
+    bad = client.get("/flows?period=24h&src_ip=%00&dst_ip=%00&service=%00")
+    assert bad.status_code == 200
+    assert "Активные фильтры" not in bad.text
+
 
 def test_login_wrong_credentials_and_success_logout() -> None:
     cipher = make_cipher()

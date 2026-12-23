@@ -66,39 +66,79 @@ def _time_buckets(since: datetime, until: datetime, bucket_seconds: int) -> list
     ]
 
 
+def _clean_filter_text(value: str | None, max_length: int) -> str:
+    if not value:
+        return ""
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        return ""
+    return value.strip()[:max_length]
+
+
+def _clean_ip_filter(value: str | None) -> str:
+    return _clean_filter_text(value, 64)
+
+
 async def build_flow_context(
     repository: Repository,
     period_raw: str | None,
     *,
     flow_port: str,
+    src_ip: str | None = None,
+    dst_ip: str | None = None,
+    service: str | None = None,
 ) -> dict[str, Any]:
     period, period_label, seconds = parse_period(period_raw)
     now = datetime.now(timezone.utc)
     since = now - timedelta(seconds=seconds)
     bucket_seconds = _flow_bucket_seconds(seconds)
+    filters = {
+        "src_ip": _clean_ip_filter(src_ip),
+        "dst_ip": _clean_ip_filter(dst_ip),
+        "service": _clean_filter_text(service, 128),
+    }
+    filter_kwargs = {
+        "src_ip": filters["src_ip"] or None,
+        "dst_ip": filters["dst_ip"] or None,
+        "service": filters["service"] or None,
+    }
+    has_filters = any(filters.values())
 
     (
         summary,
         timeseries,
         protocols,
+        services,
+        service_options,
         sources,
         destinations,
         conversations,
         ports,
         exporters,
     ) = await asyncio.gather(
-        repository.get_flow_summary(since, until=now),
-        repository.get_flow_timeseries(since, bucket_seconds, until=now),
-        repository.get_flow_protocols(since, until=now),
-        repository.get_top_flow_sources(since, 15, until=now),
-        repository.get_top_flow_destinations(since, 15, until=now),
-        repository.get_top_flow_conversations(since, 50, until=now),
-        repository.get_top_flow_ports(since, 20, until=now),
+        repository.get_flow_summary(since, until=now, **filter_kwargs),
+        repository.get_flow_timeseries(since, bucket_seconds, until=now, **filter_kwargs),
+        repository.get_flow_protocols(since, until=now, **filter_kwargs),
+        repository.get_flow_services(since, until=now, **filter_kwargs),
+        repository.get_flow_service_options(since, until=now),
+        repository.get_top_flow_sources(since, 15, until=now, **filter_kwargs),
+        repository.get_top_flow_destinations(since, 15, until=now, **filter_kwargs),
+        repository.get_top_flow_conversations(since, 50, until=now, **filter_kwargs),
+        repository.get_top_flow_ports(since, 20, until=now, **filter_kwargs),
         repository.list_flow_exporters(),
     )
 
     total_bytes = summary["bytes"]
     has_data = total_bytes > 0 or summary["packets"] > 0 or summary["flows"] > 0
+    if filters["service"] and filters["service"] not in service_options:
+        service_options = sorted([*service_options, filters["service"]])
+    has_period_data = has_data
+    if has_filters and not has_data:
+        period_summary = await repository.get_flow_summary(since, until=now)
+        has_period_data = (
+            period_summary["bytes"] > 0
+            or period_summary["packets"] > 0
+            or period_summary["flows"] > 0
+        )
     protocol_rows = []
     for row in protocols:
         share = (row["bytes"] / total_bytes * 100.0) if total_bytes else 0.0
@@ -111,6 +151,31 @@ async def build_flow_context(
                 "flows_text": format_number(row["flows"]),
             }
         )
+
+    service_rows = []
+    for row in services:
+        share = (row["bytes"] / total_bytes * 100.0) if total_bytes else 0.0
+        service_rows.append(
+            {
+                **row,
+                "share_pct": share,
+                "bytes_text": format_bytes(row["bytes"]),
+                "packets_text": format_number(row["packets"]),
+                "flows_text": format_number(row["flows"]),
+            }
+        )
+    service_chart = bar_chart(
+        [
+            (
+                row["name"],
+                row["bytes"],
+                f"{format_bytes(row['bytes'])} · {row['share_pct']:.1f}%",
+            )
+            for row in service_rows[:12]
+        ],
+        empty_text="Пока нет данных по службам",
+        color=CHART_COLORS[5],
+    )
 
     # Временной ряд по протоколам: топ-4 протокола + «Другие».
     buckets = _time_buckets(since, now, bucket_seconds)
@@ -246,6 +311,10 @@ async def build_flow_context(
         "periods": period_options(period),
         "since": since,
         "bucket_seconds": bucket_seconds,
+        "filters": filters,
+        "has_filters": has_filters,
+        "has_period_data": has_period_data,
+        "service_options": service_options,
         "summary": {
             "bytes_text": format_bytes(summary["bytes"]),
             "packets_text": format_number(summary["packets"]),
@@ -257,6 +326,8 @@ async def build_flow_context(
         },
         "has_data": has_data,
         "flow_chart": flow_chart,
+        "service_chart": service_chart,
+        "service_rows": service_rows,
         "protocol_chart": protocol_chart,
         "protocol_rows": protocol_rows,
         "source_chart": source_chart,
