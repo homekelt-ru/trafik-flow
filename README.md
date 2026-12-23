@@ -2,6 +2,8 @@
 
 Проект сбора статистики трафика с интерфейсов **MikroTik RouterOS** и **Cisco IOS / IOS-XE / NX-OS** по SNMP v2c/v3. Работает в Docker Compose: Python-коллектор опрашивает устройства, TimescaleDB хранит временные ряды, Grafana строит графики.
 
+> **Пошаговая установка с нуля** (Docker, пароли, выбор порта Grafana, настройка SNMP и первый запуск) — в файле [INSTALL.md](INSTALL.md).
+
 ## Возможности
 
 - SNMP v2c и SNMP v3 (`noAuthNoPriv`, `authNoPriv`, `authPriv`).
@@ -39,7 +41,7 @@ MikroTik / Cisco (SNMP, UDP 161)
 
 ## Быстрый старт
 
-Требования: Docker Engine с Docker Compose v2, сетевой доступ по UDP/161 от контейнера коллектора до устройств и включённый на устройствах SNMP.
+Требования: Docker Engine с Docker Compose v2, сетевой доступ по UDP к SNMP-порту устройств (обычно 161) и включённый на устройствах SNMP. Подробная установка Docker и настройка сервера — в [INSTALL.md](INSTALL.md).
 
 ```bash
 cp .env.example .env
@@ -47,12 +49,13 @@ cp config/secrets.env.example config/secrets.env
 cp config/collector.example.yaml config/collector.yaml
 ```
 
-1. В `.env` замените пароли. Удобно генерировать их в hex-виде, чтобы не было проблем с экранированием:
+1. В `.env` замените пароли (`POSTGRES_PASSWORD`, `GRAFANA_DB_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`). Удобно генерировать их в hex-виде, чтобы не было проблем с экранированием:
    ```bash
    openssl rand -hex 24
    ```
+   Там же при необходимости вручную задайте порт Grafana на хосте — `GRAFANA_PORT` (по умолчанию `3000`, например `GRAFANA_PORT=8080`).
 2. В `config/secrets.env` укажите SNMP community/логины и пароли.
-3. В `config/collector.yaml` укажите адреса устройств и, при необходимости, фильтры интерфейсов.
+3. В `config/collector.yaml` укажите адреса устройств, при необходимости SNMP-порт устройства (`port`, по умолчанию `161`), и фильтры интерфейсов.
 
 Запуск:
 
@@ -62,14 +65,14 @@ docker compose ps
 docker compose logs -f collector
 ```
 
-Grafana: <http://localhost:3000>, логин `GRAFANA_ADMIN_USER` / пароль `GRAFANA_ADMIN_PASSWORD` из `.env`. В папке **Trafik Flow** появятся дашборды:
+Grafana: `http://<IP-сервера>:<GRAFANA_PORT>` (по умолчанию <http://localhost:3000>), логин `GRAFANA_ADMIN_USER` / пароль `GRAFANA_ADMIN_PASSWORD` из `.env`. В папке **Trafik Flow** появятся дашборды:
 
 - **Trafik Flow — обзор**: состояние устройств, ошибки опроса, текущая загрузка интерфейсов.
 - **Trafik Flow — трафик и интерфейсы**: выбор устройства и интерфейса, текущие показатели, трафик, загрузка, ошибки и длинная история.
 
 Первый замер после запуска коллектора не содержит скоростей (нужны два замера для расчёта дельты), поэтому графики заполняются после второго цикла опроса.
 
-Подробная настройка SNMP, описание параметров и эксплуатация — в [docs/setup.md](docs/setup.md).
+Пошаговая установка — в [INSTALL.md](INSTALL.md), подробная настройка SNMP, описание параметров и эксплуатация — в [docs/setup.md](docs/setup.md).
 
 ## Как считается трафик
 
@@ -86,9 +89,9 @@ Grafana: <http://localhost:3000>, логин `GRAFANA_ADMIN_USER` / пароль
 
 - `.env` — инфраструктурные настройки и пароли БД/Grafana (не коммитится).
 - `config/secrets.env` — секреты SNMP (не коммитится). Передаётся только контейнеру `collector`.
-- `config/collector.yaml` — устройства и параметры опроса (не коммитится; шаблон — `config/collector.example.yaml`).
+- `config/collector.yaml` — устройства и параметры опроса, включая UDP-порт SNMP каждого устройства (`port`, по умолчанию `161`) (не коммитится; шаблон — `config/collector.example.yaml`).
 
-В `config/collector.yaml` можно ссылаться на любые переменные окружения из `config/secrets.env` через `${ИМЯ}`. Полный справочник параметров — в [docs/setup.md](docs/setup.md#справочник-по-конфигурации).
+В `config/collector.yaml` можно ссылаться на любые переменные окружения из `config/secrets.env` через `${ИМЯ}`. Полный справочник параметров — в [docs/setup.md](docs/setup.md#3-справочник-по-конфигурации).
 
 ## Эксплуатация
 
@@ -138,6 +141,8 @@ TEST_DATABASE_URL=postgresql://trafik:test@127.0.0.1:55432/trafik_test pytest -m
 
 ```text
 .
+├── INSTALL.md                   # пошаговая установка
+├── README.md
 ├── compose.yaml
 ├── .env.example
 ├── config/
@@ -151,7 +156,8 @@ TEST_DATABASE_URL=postgresql://trafik:test@127.0.0.1:55432/trafik_test pytest -m
 │   ├── src/trafik_flow/         # коллектор, SNMP, расчёт скоростей, репозиторий
 │   └── tests/                   # модульные и интеграционные тесты
 ├── db/init/10-grafana-readonly.sh
-├── docs/setup.md
+├── docs/
+│   └── setup.md                 # справочник по настройке и эксплуатации
 └── grafana/
     ├── dashboards/              # overview.json, interfaces.json
     └── provisioning/            # датасорс и провайдер дашбордов

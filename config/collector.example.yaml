@@ -19,7 +19,8 @@ devices:
   # --- MikroTik RouterOS, SNMP v2c ---
   - name: mikrotik-edge
     host: 192.0.2.10
-    # port: 161
+    # UDP-порт SNMP на устройстве. По умолчанию 161; можно указать свой вручную.
+    port: 161
     # poll_interval_seconds: 30
     snmp:
       version: v2c
@@ -35,6 +36,7 @@ devices:
   # --- Cisco IOS / IOS-XE, SNMP v3 authPriv ---
   - name: cisco-core
     host: 192.0.2.20
+    port: 161
     # poll_interval_seconds: 30
     snmp:
       version: v3

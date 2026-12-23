@@ -68,6 +68,25 @@ devices:
     assert not device.interfaces.matches("wlan1")
 
 
+def test_device_custom_snmp_port(tmp_path: Path) -> None:
+    path = write_yaml(
+        tmp_path,
+        """
+devices:
+  - name: mikrotik-custom-port
+    host: 192.0.2.10
+    port: 1161
+    snmp: {version: v2c, community: c}
+  - name: cisco-default-port
+    host: 192.0.2.20
+    snmp: {version: v2c, community: c}
+""",
+    )
+    config = load_config(path, {})
+    assert config.devices[0].port == 1161
+    assert config.devices[1].port == 161
+
+
 def test_load_v3_auth_priv_and_protocol_aliases(tmp_path: Path) -> None:
     path = write_yaml(
         tmp_path,
