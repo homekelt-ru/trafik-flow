@@ -46,6 +46,8 @@ def test_line_chart_renders_svg_and_escapes_labels() -> None:
     assert "TCP" in text and "UDP" in text
     assert "UTC" in text
     assert "Нет данных" in str(line_chart([]))
+    assert text.count("UTC") == 1
+    assert " UTC</text>" in text
     single = str(line_chart([ChartSeries("one", [(T0, 123.0)])]))
     assert "<circle" in single and "<path" not in single
 
@@ -62,6 +64,11 @@ def test_bar_chart_and_downsample() -> None:
     assert "<b>" not in chart
     assert "style=" not in chart
     assert "пусто" in str(bar_chart([], empty_text="пусто"))
+    long_chart = str(
+        bar_chart([("SIP-" + "x" * 20000, 1, "1 Б")], width=480)
+    )
+    assert "…" in long_chart
+    assert len(long_chart) < 2000
     points = [(T0 + timedelta(seconds=i), float(i)) for i in range(100)]
     reduced = downsample(points, max_points=10)
     assert len(reduced) == 10

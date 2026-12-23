@@ -168,21 +168,21 @@ def line_chart(
             f'font-size="11" fill="#4a5d68">{label}</text>'
         )
 
-    # Подписи оси X.
+    # Подписи оси X. UTC добавляется к последней метке, чтобы не рисовать
+    # два текста в одной и той же точке.
     for index in range(3):
         ratio = index / 2
         moment = min_time + (max_time - min_time) * ratio
         x = left + ratio * plot_width
         anchor = "start" if index == 0 else "end" if index == 2 else "middle"
-        label = html.escape(_format_axis_time(moment, span_seconds))
+        label_text = _format_axis_time(moment, span_seconds)
+        if index == 2:
+            label_text += " UTC"
+        label = html.escape(label_text)
         parts.append(
             f'<text x="{x:.1f}" y="{height - 10}" text-anchor="{anchor}" '
             f'font-size="11" fill="#4a5d68">{label}</text>'
         )
-    parts.append(
-        f'<text x="{width - right}" y="{height - 10}" text-anchor="end" '
-        f'font-size="10" fill="#84949d">UTC</text>'
-    )
 
     # Линии рядов; одиночные точки рисуем маркерами, чтобы они были видны.
     for line in series:
@@ -234,10 +234,60 @@ def line_chart(
     return Markup("".join(parts))
 
 
+_BAR_LABEL_FONT = 11.5
+_BAR_VALUE_FONT = 11
+_BAR_GAP = 12
+_BAR_LABEL_SHARE = 0.36
+_BAR_VALUE_SHARE = 0.34
+
+_NARROW_CHARS = frozenset(" \u00a0.,:;·'|!ilIjtf()[]/-")
+_WIDE_CHARS = frozenset("mwMWЖШЩЮЫМДжшщюымФф@%—…+#&=<>")
+
+
+def _text_width(text: str, font_size: float) -> float:
+    """Оценка ширины строки сверху: шрифт на сервере недоступен.
+
+    Коэффициенты взяты с запасом относительно Golos Text и запасных
+    Segoe UI / Arial, чтобы реальный текст был не шире оценки.
+    """
+    total = 0.0
+    for char in text:
+        if char in _NARROW_CHARS:
+            total += 0.46
+        elif char in _WIDE_CHARS:
+            total += 1.1
+        elif char.isdigit():
+            total += 0.66
+        elif char.isupper():
+            total += 0.84
+        else:
+            total += 0.72
+    return total * font_size
+
+
+def _fit_text(text: str, max_width: float, font_size: float) -> str:
+    if _text_width(text, font_size) <= max_width:
+        return text
+    ellipsis = "…"
+    ellipsis_width = _text_width(ellipsis, font_size)
+    if max_width <= ellipsis_width:
+        return ellipsis
+    available = max_width - ellipsis_width
+    total = 0.0
+    result: list[str] = []
+    for char in text:
+        width = _text_width(char, font_size)
+        if total + width > available:
+            break
+        total += width
+        result.append(char)
+    return "".join(result).rstrip() + ellipsis
+
+
 def bar_chart(
     items: Sequence[tuple[str, float, str]],
     *,
-    width: int = 560,
+    width: int = 480,
     row_height: int = 25,
     empty_text: str = "Нет данных",
     color: str = CHART_COLORS[0],
@@ -247,34 +297,51 @@ def bar_chart(
     max_value = max((float(value) for _, value, _ in items), default=0.0)
     if max_value <= 0:
         max_value = 1.0
-    left = 170
-    right = 78
-    label_width = width - left - right
+    # Колонки подписей и значений подбираются по самому длинному тексту, а
+    # слишком длинные строки укорачиваются: текст не должен заходить на полосу
+    # и выходить за viewBox.
+    labels = [
+        _fit_text(str(raw_label), width * _BAR_LABEL_SHARE, _BAR_LABEL_FONT)
+        for raw_label, _, _ in items
+    ]
+    displays = [
+        _fit_text(str(display), width * _BAR_VALUE_SHARE, _BAR_VALUE_FONT)
+        for _, _, display in items
+    ]
+    left = ceil(max(_text_width(label, _BAR_LABEL_FONT) for label in labels)) + _BAR_GAP
+    value_width = max(_text_width(text, _BAR_VALUE_FONT) for text in displays)
+    right = ceil(value_width) + _BAR_GAP + 1
+    label_width = max(width - left - right, 0)
     height = max(row_height * len(items) + 4, row_height)
     parts: list[str] = [
         f'<svg class="chart-svg chart-svg--bars" viewBox="0 0 {width} {height}" '
         f'role="img" aria-label="Распределение" xmlns="http://www.w3.org/2000/svg">'
     ]
-    for index, (raw_label, value, display) in enumerate(items):
+    for index, (_, value, _) in enumerate(items):
         y = index * row_height + 4
-        label = html.escape(shorten(raw_label, 24))
+        label = html.escape(labels[index])
         parts.append(
-            f'<text x="0" y="{y + 13}" font-size="11.5" fill="#172834">{label}</text>'
+            f'<text x="0" y="{y + 13}" font-size="{_BAR_LABEL_FONT}" '
+            f'fill="#172834">{label}</text>'
         )
-        parts.append(
-            f'<rect x="{left}" y="{y + 3}" width="{label_width}" height="13" rx="3" '
-            f'fill="#e8eef0" />'
-        )
+        if label_width > 0:
+            parts.append(
+                f'<rect x="{left}" y="{y + 3}" width="{label_width}" height="13" '
+                f'rx="3" fill="#e8eef0" />'
+            )
         ratio = min(max(float(value) / max_value, 0.0), 1.0)
-        bar_width = max(label_width * ratio, 1.0 if value > 0 else 0.0)
+        bar_width = min(
+            max(label_width * ratio, 2.0 if value > 0 else 0.0), label_width
+        )
         if bar_width > 0:
             parts.append(
                 f'<rect x="{left}" y="{y + 3}" width="{bar_width:.1f}" height="13" '
-                f'rx="3" fill="{color}" />'
+                f'rx="{min(3.0, bar_width / 2):g}" fill="{color}" />'
             )
         parts.append(
-            f'<text x="{width}" y="{y + 13}" text-anchor="end" font-size="11" '
-            f'fill="#4a5d68">{html.escape(display)}</text>'
+            f'<text x="{width - 1}" y="{y + 13}" text-anchor="end" '
+            f'font-size="{_BAR_VALUE_FONT}" fill="#4a5d68">'
+            f"{html.escape(displays[index])}</text>"
         )
     parts.append("</svg>")
     return Markup("".join(parts))
