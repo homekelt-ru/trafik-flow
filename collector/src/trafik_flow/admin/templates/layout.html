@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block body %}
+<header class="topbar">
+  <div class="topbar__inner">
+    <a class="brand" href="/devices" aria-label="Trafik Flow — список устройств">
+      <span class="brand__mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <span class="brand__text">
+        <strong>Trafik Flow</strong>
+        <span>подключения устройств</span>
+      </span>
+    </a>
+    <div class="topbar__side">
+      <span class="topbar__user">Вы вошли как <strong>{{ user }}</strong></span>
+      <form method="post" action="/logout" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="btn btn--topbar" type="submit">Выйти</button>
+      </form>
+    </div>
+  </div>
+</header>
+
+<main class="page">
+  {% if flash %}
+  <div class="flash flash--{{ flash.level }}" role="{{ 'alert' if flash.level == 'error' else 'status' }}">
+    <span class="flash__dot" aria-hidden="true"></span>
+    <span>{{ flash.text }}</span>
+  </div>
+  {% endif %}
+  {% block content %}{% endblock %}
+</main>
+
+<footer class="footer">
+  <span>Trafik Flow — настройки подключений MikroTik и Cisco</span>
+  <span>Изменения применяются без перезапуска коллектора</span>
+</footer>
+{% endblock %}

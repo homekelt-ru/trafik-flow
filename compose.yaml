@@ -29,6 +29,7 @@ services:
       - backend
 
   migrate:
+    image: trafik-flow-app:local
     build:
       context: ./collector
     command: ["sh", "-c", "alembic upgrade head && trafik-apply-policies"]
@@ -45,18 +46,21 @@ services:
       - backend
 
   collector:
+    image: trafik-flow-app:local
     build:
       context: ./collector
     command: ["trafik-collector"]
     env_file:
-      - ./config/secrets.env
+      - path: ./config/secrets.env
+        required: false
     environment:
       <<: *db-environment
+      SECRETS_KEY: ${SECRETS_KEY:?SECRETS_KEY is required}
       CONFIG_PATH: /app/config/collector.yaml
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       HEALTHCHECK_MAX_AGE_SECONDS: "${HEALTHCHECK_MAX_AGE_SECONDS:-300}"
     volumes:
-      - ./config/collector.yaml:/app/config/collector.yaml:ro
+      - ./config:/app/config:ro
     depends_on:
       db:
         condition: service_healthy
@@ -68,6 +72,42 @@ services:
       timeout: 15s
       retries: 3
       start_period: 20s
+    restart: unless-stopped
+    networks:
+      - backend
+
+  admin:
+    image: trafik-flow-app:local
+    build:
+      context: ./collector
+    command: ["trafik-admin"]
+    environment:
+      <<: *db-environment
+      SECRETS_KEY: ${SECRETS_KEY:?SECRETS_KEY is required}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required}
+      ADMIN_SESSION_SECRET: ${ADMIN_SESSION_SECRET:?ADMIN_SESSION_SECRET is required}
+      ADMIN_COOKIE_SECURE: ${ADMIN_COOKIE_SECURE:-false}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "${ADMIN_PORT:-8081}:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     restart: unless-stopped
     networks:
       - backend

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -20,13 +21,25 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from fastapi.testclient import TestClient
 from sqlalchemy.engine import make_url
+from support import FakeClock, FakeSnmp, make_cipher, make_device
+from trafik_flow.admin.app import create_app
+from trafik_flow.admin.settings import AdminSettings
+from trafik_flow.bootstrap import import_legacy_config
 from trafik_flow.collector import TrafficCollector
 from trafik_flow.config import (
     AppConfig,
     DatabaseSettings,
     DeviceConfig,
     RetentionSettings,
+)
+from trafik_flow.crypto import SecretCipher
+from trafik_flow.device_store import (
+    DeviceConfigError,
+    DuplicateDeviceError,
+    VersionConflictError,
+    stored_to_config,
 )
 from trafik_flow.models import FetchResult, InterfaceSnapshot, Sample
 from trafik_flow.policies import apply_policies
@@ -43,10 +56,6 @@ if not TEST_DATABASE_URL:
 pytestmark = pytest.mark.integration
 
 COLLECTOR_DIR = Path(__file__).resolve().parents[2]
-# Отсчёт от текущего времени, чтобы retention-политика (30 дней) не удалила
-# тестовые замеры прямо во время выполнения тестов.
-T0 = (datetime.now(timezone.utc) - timedelta(hours=2)).replace(microsecond=0)
-
 _url = make_url(TEST_DATABASE_URL)
 SETTINGS = DatabaseSettings(
     host=_url.host or "localhost",
@@ -55,6 +64,10 @@ SETTINGS = DatabaseSettings(
     user=_url.username or "",
     password=_url.password or "",
 )
+CIPHER: SecretCipher = make_cipher()
+# Отсчёт от текущего времени, чтобы retention-политика (30 дней) не удалила
+# тестовые замеры прямо во время выполнения тестов.
+T0 = (datetime.now(timezone.utc) - timedelta(hours=2)).replace(microsecond=0)
 
 
 def _connect(**extra: Any) -> psycopg.Connection[Any]:
@@ -63,14 +76,32 @@ def _connect(**extra: Any) -> psycopg.Connection[Any]:
     return psycopg.connect(**kwargs)
 
 
+def _repo() -> Repository:
+    return Repository(SETTINGS, CIPHER)
+
+
 def _device(name: str, host: str = "192.0.2.1", **kwargs: Any) -> DeviceConfig:
-    data: dict[str, Any] = {
-        "name": name,
-        "host": host,
-        "snmp": {"version": "v2c", "community": "c"},
-    }
-    data.update(kwargs)
-    return DeviceConfig.model_validate(data)
+    return make_device(name, host=host, **kwargs)
+
+
+def _v3_device(name: str = "cisco-core", **kwargs: Any) -> DeviceConfig:
+    return make_device(
+        name,
+        host="192.0.2.20",
+        port=1161,
+        snmp={
+            "version": "v3",
+            "username": "monitor",
+            "context_name": "public",
+            "security_level": "authPriv",
+            "auth_protocol": "SHA256",
+            "auth_password": "auth-pass-123",
+            "priv_protocol": "AES256",
+            "priv_password": "priv-pass-123",
+        },
+        interfaces={"include": ["^GigabitEthernet"], "exclude": ["mgmt"]},
+        **kwargs,
+    )
 
 
 def _iface(if_index: int, name: str, **kwargs: Any) -> InterfaceSnapshot:
@@ -102,39 +133,308 @@ def migrated_database() -> None:
 @pytest.fixture(autouse=True)
 def clean_tables() -> None:
     with _connect(autocommit=True) as conn:
-        conn.execute("TRUNCATE TABLE devices, collector_heartbeat RESTART IDENTITY CASCADE")
+        conn.execute(
+            "TRUNCATE TABLE devices, collector_heartbeat, app_settings RESTART IDENTITY CASCADE"
+        )
 
 
-async def test_sync_devices_upserts_and_disables_removed() -> None:
-    repo = Repository(SETTINGS)
-    ids = await repo.sync_devices([_device("a", "192.0.2.1"), _device("b", "192.0.2.2")])
-    assert set(ids) == {"a", "b"}
+async def test_device_crud_encrypts_secrets_and_hides_disabled() -> None:
+    repo = _repo()
+    v2c = make_device(
+        "alpha",
+        host="192.0.2.10",
+        port=1161,
+        poll_interval_seconds=30,
+        timeout_seconds=2.5,
+        retries=1,
+        interfaces={"include": ["^ether"], "exclude": ["mgmt"]},
+        snmp={"version": "v2c", "community": "secret-community-alpha"},
+    )
+    v3 = _v3_device()
 
-    ids2 = await repo.sync_devices([_device("a", "192.0.2.10"), _device("c", "192.0.2.3")])
-    assert ids2["a"] == ids["a"]
-    assert ids2["c"] != ids["b"]
+    alpha_id = await repo.create_device(v2c, enabled=True)
+    beta_id = await repo.create_device(v3, enabled=False)
+    assert alpha_id != beta_id
 
+    with pytest.raises(DuplicateDeviceError):
+        await repo.create_device(v2c)
+    with pytest.raises(DuplicateDeviceError):
+        await repo.update_device(beta_id, make_device("alpha"), enabled=True)
+
+    stored = await repo.list_stored_devices()
+    assert [item.name for item in stored] == ["alpha", "cisco-core"]
+    alpha_stored, beta_stored = stored
+    assert stored_to_config(alpha_stored, CIPHER) == v2c
+    assert stored_to_config(beta_stored, CIPHER) == v3
+    assert alpha_stored.community_enc != "secret-community-alpha"
+    assert "secret-community-alpha" not in str(alpha_stored)
+    assert beta_stored.v3_auth_password_enc != "auth-pass-123"
+    assert beta_stored.v3_priv_password_enc != "priv-pass-123"
+    assert await repo.list_stored_devices(enabled_only=True) == [alpha_stored]
+
+    # В БД нет открытых секретов.
     with _connect() as conn:
-        rows = conn.execute(
-            "SELECT name, host, enabled FROM devices ORDER BY name"
+        raw = conn.execute(
+            "SELECT community_enc, v3_auth_password_enc, v3_priv_password_enc, "
+            "v3_priv_protocol, include_patterns FROM devices ORDER BY id"
         ).fetchall()
-    assert rows == [
-        ("a", "192.0.2.10", True),
-        ("b", "192.0.2.2", False),
-        ("c", "192.0.2.3", True),
-    ]
+    assert raw[0][0] != "secret-community-alpha"
+    assert raw[0][4] == ["^ether"]
+    assert raw[1][1] not in (None, "auth-pass-123")
+    assert raw[1][2] not in (None, "priv-pass-123")
+    assert raw[1][3] == "AES256"
+    assert CIPHER.decrypt(raw[1][1]) == "auth-pass-123"
 
-    ids3 = await repo.sync_devices([_device("a", "192.0.2.10")])
-    assert ids3 == {"a": ids["a"]}
+    # Обновление: новый секрет, отключение, сброс индивидуальных интервалов.
+    updated_config = make_device(
+        "alpha-renamed",
+        host="192.0.2.11",
+        snmp={"version": "v2c", "community": "new-community-alpha"},
+    )
+    assert await repo.update_device(alpha_id, updated_config, enabled=False) is True
+    alpha_updated = await repo.get_stored_device(alpha_id)
+    assert alpha_updated is not None
+    assert alpha_updated.name == "alpha-renamed"
+    assert alpha_updated.enabled is False
+    assert alpha_updated.poll_interval_seconds is None
+    assert CIPHER.decrypt(alpha_updated.community_enc) == "new-community-alpha"
+    assert await repo.list_stored_devices(enabled_only=True) == []
+
+    assert await repo.set_device_enabled(alpha_id, True) is True
+    assert (await repo.get_stored_device(alpha_id)).enabled is True
+    assert await repo.set_device_enabled(9999, True) is False
+
+    # Переключение версии SNMP очищает неиспользуемые секреты.
+    assert await repo.update_device(alpha_id, _v3_device("alpha-renamed"), enabled=True)
+    switched = await repo.get_stored_device(alpha_id)
+    assert switched is not None
+    assert switched.snmp_version == "v3"
+    assert switched.community_enc is None
+    assert CIPHER.decrypt(switched.v3_auth_password_enc) == "auth-pass-123"
+
+    # Удаление и повторное удаление.
     with _connect() as conn:
-        enabled = conn.execute("SELECT count(*) FROM devices WHERE enabled").fetchone()
-    assert enabled == (1,)
+        conn.execute(
+            "INSERT INTO collector_state (device_id, last_attempt_at, last_error) "
+            "VALUES (%s, now(), 'err')",
+            (alpha_id,),
+        )
+    assert await repo.delete_device(alpha_id) is True
+    assert await repo.get_stored_device(alpha_id) is None
+    assert await repo.delete_device(alpha_id) is False
+    with _connect() as conn:
+        state_count = conn.execute(
+            "SELECT count(*) FROM collector_state WHERE device_id = %s", (alpha_id,)
+        ).fetchone()
+    assert state_count == (0,)
+
+
+async def test_optimistic_locking_and_stale_poll_results() -> None:
+    repo = _repo()
+    device_id = await repo.create_device(_device("r1"), enabled=True)
+    initial = await repo.get_stored_device(device_id)
+    assert initial is not None
+    version1 = initial.updated_at
+
+    # Неверная версия — конфликт, данные не меняются.
+    with pytest.raises(VersionConflictError):
+        await repo.update_device(
+            device_id,
+            _device("r1", host="192.0.2.99"),
+            enabled=True,
+            expected_updated_at=version1 - timedelta(seconds=1),
+        )
+    unchanged = await repo.get_stored_device(device_id)
+    assert unchanged is not None and unchanged.host == "192.0.2.1"
+
+    # Верная версия — обновление проходит, версия меняется.
+    assert await repo.update_device(
+        device_id,
+        _device("r1", host="192.0.2.77"),
+        enabled=True,
+        expected_updated_at=version1,
+    )
+    current = await repo.get_stored_device(device_id)
+    assert current is not None
+    version2 = current.updated_at
+    assert current.host == "192.0.2.77"
+    assert version2 != version1
+
+    # Результаты опроса со старой версией отбрасываются (успех и ошибка).
+    stale_success = await repo.save_poll_success(
+        device_id=device_id,
+        interfaces=[_iface(1, "ether1")],
+        samples=[_sample(1, T0, in_bps=100.0)],
+        polled_at=T0,
+        duration_ms=1,
+        expected_updated_at=version1,
+    )
+    stale_failure = await repo.save_poll_failure(
+        device_id=device_id,
+        failed_at=T0,
+        error="SNMP: timeout",
+        duration_ms=1,
+        expected_updated_at=version1,
+    )
+    assert stale_success is False
+    assert stale_failure is False
+    with _connect() as conn:
+        assert conn.execute("SELECT count(*) FROM samples").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM interfaces").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM collector_state").fetchone() == (0,)
+
+    # Для актуальной версии результаты записываются.
+    assert await repo.save_poll_success(
+        device_id=device_id,
+        interfaces=[_iface(1, "ether1")],
+        samples=[_sample(1, T0, in_bps=100.0)],
+        polled_at=T0,
+        duration_ms=1,
+        expected_updated_at=version2,
+    )
+    assert await repo.save_poll_failure(
+        device_id=device_id,
+        failed_at=T0 + timedelta(seconds=60),
+        error="SNMP: timeout",
+        duration_ms=2,
+        expected_updated_at=version2,
+    )
+    with _connect() as conn:
+        assert conn.execute("SELECT count(*) FROM samples").fetchone() == (1,)
+        assert conn.execute("SELECT count(*) FROM collector_state").fetchone() == (1,)
+
+    # После отключения результаты даже с актуальной версией не пишутся.
+    assert await repo.set_device_enabled(device_id, False) is True
+    disabled_version = (await repo.get_stored_device(device_id)).updated_at
+    assert await repo.save_poll_success(
+        device_id=device_id,
+        interfaces=[_iface(1, "ether1")],
+        samples=[_sample(1, T0 + timedelta(seconds=120), in_bps=200.0)],
+        polled_at=T0 + timedelta(seconds=120),
+        duration_ms=1,
+        expected_updated_at=disabled_version,
+    ) is False
+    with _connect() as conn:
+        assert conn.execute("SELECT count(*) FROM samples").fetchone() == (1,)
+
+
+async def test_delete_device_cleans_materialized_hourly_aggregates() -> None:
+    repo = _repo()
+    device_id = await repo.create_device(_device("to-delete"), enabled=True)
+    # Данные старше окна штатного refresh (3 дня): без явного пересчёта
+    # материализованные строки остались бы в samples_hourly.
+    old_hour = (datetime.now(timezone.utc) - timedelta(days=10)).replace(
+        minute=0, second=0, microsecond=0
+    )
+    await repo.save_poll_success(
+        device_id=device_id,
+        interfaces=[_iface(1, "ether1")],
+        samples=[
+            _sample(
+                1,
+                old_hour + timedelta(minutes=5),
+                in_bps=100.0,
+                out_bps=50.0,
+                in_errors_delta=2,
+                out_errors_delta=1,
+            )
+        ],
+        polled_at=old_hour + timedelta(minutes=5),
+        duration_ms=1,
+    )
+    with _connect(autocommit=True) as conn:
+        interface_id = conn.execute(
+            "SELECT id FROM interfaces WHERE device_id = %s", (device_id,)
+        ).fetchone()[0]
+        conn.execute("CALL refresh_continuous_aggregate('samples_hourly', NULL, NULL)")
+        before = conn.execute(
+            "SELECT count(*) FROM samples_hourly WHERE interface_id = %s",
+            (interface_id,),
+        ).fetchone()[0]
+    assert before == 1
+
+    assert await repo.delete_device(device_id) is True
+
+    with _connect() as conn:
+        assert conn.execute("SELECT count(*) FROM devices").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM interfaces").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM samples").fetchone() == (0,)
+        assert conn.execute(
+            "SELECT count(*) FROM samples_hourly WHERE interface_id = %s",
+            (interface_id,),
+        ).fetchone() == (0,)
+
+
+async def test_app_settings_roundtrip() -> None:
+    repo = _repo()
+    assert await repo.get_setting("legacy_config_imported") is None
+    await repo.set_setting("legacy_config_imported", "imported=1")
+    assert await repo.get_setting("legacy_config_imported") == "imported=1"
+    await repo.set_setting("legacy_config_imported", "imported=2")
+    assert await repo.get_setting("legacy_config_imported") == "imported=2"
+
+
+async def test_bootstrap_imports_legacy_yaml_once(tmp_path: Path) -> None:
+    repo = _repo()
+    # Строка от старой версии коллектора: устройство есть, но настроек SNMP нет.
+    with _connect() as conn:
+        legacy_id = conn.execute(
+            "INSERT INTO devices (name, host) VALUES ('legacy', '192.0.2.50') RETURNING id"
+        ).fetchone()[0]
+    path = tmp_path / "collector.yaml"
+    path.write_text(
+        """
+poll_interval_seconds: 45
+timeout_seconds: 4
+retries: 1
+devices:
+  - name: legacy
+    host: 192.0.2.51
+    poll_interval_seconds: 20
+    snmp: {version: v2c, community: "${LEGACY_COMMUNITY}"}
+  - name: imported-new
+    host: 192.0.2.52
+    snmp: {version: v2c, community: another-secret}
+""",
+        encoding="utf-8",
+    )
+
+    imported = await import_legacy_config(repo, path, {"LEGACY_COMMUNITY": "legacy-secret"})
+    assert imported == 2
+
+    stored = {item.name: item for item in await repo.list_stored_devices()}
+    assert set(stored) == {"legacy", "imported-new"}
+    assert stored["legacy"].id == legacy_id  # история устройства сохранена
+    assert stored["legacy"].host == "192.0.2.51"
+    assert stored["legacy"].poll_interval_seconds == 20
+    assert stored["legacy"].timeout_seconds == 4
+    assert stored["legacy"].retries == 1
+    assert CIPHER.decrypt(stored["legacy"].community_enc) == "legacy-secret"
+    assert stored["imported-new"].poll_interval_seconds == 45
+    assert stored["imported-new"].timeout_seconds == 4
+    assert stored["imported-new"].retries == 1
+    assert stored_to_config(stored["imported-new"], CIPHER).snmp.community == "another-secret"
+
+    # Повторный запуск не импортирует и не перезаписывает устройства.
+    assert await import_legacy_config(repo, path, {"LEGACY_COMMUNITY": "changed"}) == 0
+    assert len(await repo.list_stored_devices()) == 2
+
+
+async def test_broken_secret_is_reported_not_leaked() -> None:
+    repo = _repo()
+    await repo.create_device(_device("r1"))
+    with _connect() as conn:
+        conn.execute("UPDATE devices SET community_enc = 'corrupted-token'")
+    stored = (await repo.list_stored_devices())[0]
+    with pytest.raises(DeviceConfigError, match="расшифровать"):
+        stored_to_config(stored, CIPHER)
+    with pytest.raises(DeviceConfigError, match="расшифровать"):
+        stored_to_config(stored, SecretCipher("cd" * 32))
 
 
 async def test_save_poll_success_persists_interfaces_samples_and_state() -> None:
-    repo = Repository(SETTINGS)
-    device = _device("r1")
-    device_id = (await repo.sync_devices([device]))["r1"]
+    repo = _repo()
+    device_id = await repo.create_device(_device("r1"), enabled=True)
 
     interfaces = [
         _iface(1, "ether1", description="uplink", alias="to-core", oper_status=1),
@@ -240,11 +540,14 @@ async def test_save_poll_success_persists_interfaces_samples_and_state() -> None
             "SELECT last_success_at, last_duration_ms FROM collector_state"
         ).fetchone()
         assert state == (T0 + timedelta(seconds=60), 50)
+        statuses = await repo.get_device_statuses()
+        assert statuses[device_id].last_error is None
+        assert statuses[device_id].last_success_at == T0 + timedelta(seconds=60)
 
 
 async def test_failure_keeps_last_success_and_truncates_error() -> None:
-    repo = Repository(SETTINGS)
-    device_id = (await repo.sync_devices([_device("r1")]))["r1"]
+    repo = _repo()
+    device_id = await repo.create_device(_device("r1"))
     await repo.save_poll_success(
         device_id=device_id,
         interfaces=[_iface(1, "ether1")],
@@ -271,7 +574,6 @@ async def test_failure_keeps_last_success_and_truncates_error() -> None:
     assert len(state[2]) == 1000
     assert state[3] == 9000
 
-    # Следующий успех очищает ошибку и обновляет last_success.
     await repo.save_poll_success(
         device_id=device_id,
         interfaces=[_iface(1, "ether1")],
@@ -287,7 +589,7 @@ async def test_failure_keeps_last_success_and_truncates_error() -> None:
 
 
 async def test_heartbeat_roundtrip() -> None:
-    repo = Repository(SETTINGS)
+    repo = _repo()
     assert await repo.get_last_heartbeat() is None
     await repo.heartbeat(T0)
     assert await repo.get_last_heartbeat() == T0
@@ -296,8 +598,8 @@ async def test_heartbeat_roundtrip() -> None:
 
 
 async def test_hourly_continuous_aggregate_and_retention_policies() -> None:
-    repo = Repository(SETTINGS)
-    device_id = (await repo.sync_devices([_device("r1")]))["r1"]
+    repo = _repo()
+    device_id = await repo.create_device(_device("r1"))
     hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     samples = [
         _sample(
@@ -353,7 +655,6 @@ async def test_hourly_continuous_aggregate_and_retention_policies() -> None:
     assert row[6] == 5
     assert row[7] == 1
 
-    # Политики из переменных окружения действительно применяются и обновляются.
     await apply_policies(SETTINGS, RetentionSettings(raw_days=14, hourly_days=365, compression_after_days=3))
     with _connect() as conn:
         jobs = conn.execute(
@@ -368,31 +669,142 @@ async def test_hourly_continuous_aggregate_and_retention_policies() -> None:
     await apply_policies(SETTINGS, RetentionSettings())
 
 
-class _FakeSnmp:
-    def __init__(self, results: dict[str, list[FetchResult | Exception]]) -> None:
-        self.results = results
-        self.counts: dict[str, int] = {}
+def test_admin_web_crud_with_real_repository() -> None:
+    """Полный цикл админки (создание, правка без смены секрета, отключение, удаление) на SQL-репозитории."""
+    admin = AdminSettings(
+        username="admin",
+        password="admin-pass-123",
+        session_secret="s" * 48,
+        cookie_secure=False,
+    )
+    app = create_app(admin, _repo(), CIPHER)
+    client = TestClient(app, follow_redirects=False)
 
-    async def fetch(self, device: DeviceConfig, *, timeout: float, retries: int) -> FetchResult:
-        count = self.counts.get(device.name, 0)
-        self.counts[device.name] = count + 1
-        outcome = self.results[device.name][min(count, len(self.results[device.name]) - 1)]
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
+    page = client.get("/login")
+    token = re.search(r'name="csrf_token" value="([^"]+)"', page.text).group(1)  # type: ignore[union-attr]
+    assert client.post(
+        "/login",
+        data={
+            "csrf_token": token,
+            "username": "admin",
+            "password": "admin-pass-123",
+            "next": "/devices",
+        },
+    ).status_code == 303
+    devices_page = client.get("/devices")
+    token = re.search(r'name="csrf_token" value="([^"]+)"', devices_page.text).group(1)  # type: ignore[union-attr]
+
+    payload = {
+        "csrf_token": token,
+        "name": "web-device",
+        "host": "192.0.2.60",
+        "port": "1161",
+        "enabled": "1",
+        "snmp_version": "v2c",
+        "community": "web-secret-community",
+        "v3_username": "",
+        "v3_context_name": "",
+        "v3_security_level": "authPriv",
+        "auth_protocol": "SHA256",
+        "auth_password": "",
+        "priv_protocol": "AES128",
+        "priv_password": "",
+        "poll_interval_seconds": "45",
+        "timeout_seconds": "",
+        "retries": "",
+        "include_patterns": "^ether",
+        "exclude_patterns": "",
+    }
+    created = client.post("/devices/new", data=payload)
+    assert created.status_code == 303
+
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT id, name, host, port, snmp_version, community_enc, poll_interval_seconds "
+            "FROM devices WHERE name = 'web-device'"
+        ).fetchone()
+    assert row is not None
+    device_id = row[0]
+    assert row[1:5] == ("web-device", "192.0.2.60", 1161, "v2c")
+    assert row[5] != "web-secret-community"
+    assert row[6] == 45
+
+    edit = client.get(f"/devices/{device_id}/edit")
+    assert edit.status_code == 200
+    assert "web-secret-community" not in edit.text
+    version = re.search(r'name="version" value="([^"]+)"', edit.text).group(1)  # type: ignore[union-attr]
+
+    # Правка без смены адреса/порта: пустое поле community сохраняет секрет.
+    payload.update({"community": "", "poll_interval_seconds": ""})
+    updated = client.post(
+        f"/devices/{device_id}/edit", data={**payload, "version": version}
+    )
+    assert updated.status_code == 303
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT host, community_enc, poll_interval_seconds FROM devices WHERE id = %s",
+            (device_id,),
+        ).fetchone()
+    assert row is not None
+    assert row[0] == "192.0.2.60"
+    assert row[2] is None
+    assert CIPHER.decrypt(row[1]) == "web-secret-community"
+
+    # Смена адреса с пустым community отклоняется: секрет нельзя отправлять на новый endpoint.
+    edit = client.get(f"/devices/{device_id}/edit")
+    version = re.search(r'name="version" value="([^"]+)"', edit.text).group(1)  # type: ignore[union-attr]
+    payload.update({"host": "192.0.2.61", "community": ""})
+    rejected = client.post(
+        f"/devices/{device_id}/edit", data={**payload, "version": version}
+    )
+    assert rejected.status_code == 422
+    assert "Адрес или UDP-порт устройства изменены" in rejected.text
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT host, community_enc FROM devices WHERE id = %s", (device_id,)
+        ).fetchone()
+    assert row is not None and row[0] == "192.0.2.60"
+    assert CIPHER.decrypt(row[1]) == "web-secret-community"
+
+    # С новым community смена адреса проходит; чужая версия формы даёт конфликт.
+    payload.update({"community": "web-secret-community-2"})
+    conflict = client.post(
+        f"/devices/{device_id}/edit",
+        data={**payload, "version": datetime(2000, 1, 1, tzinfo=timezone.utc).isoformat()},
+    )
+    assert conflict.status_code == 409
+    updated = client.post(
+        f"/devices/{device_id}/edit", data={**payload, "version": version}
+    )
+    assert updated.status_code == 303
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT host, community_enc, poll_interval_seconds FROM devices WHERE id = %s",
+            (device_id,),
+        ).fetchone()
+    assert row is not None
+    assert row[0] == "192.0.2.61"
+    assert row[2] is None
+    assert CIPHER.decrypt(row[1]) == "web-secret-community-2"
+
+    toggled = client.post(f"/devices/{device_id}/toggle", data={"csrf_token": token})
+    assert toggled.status_code == 303
+    with _connect() as conn:
+        assert conn.execute(
+            "SELECT enabled FROM devices WHERE id = %s", (device_id,)
+        ).fetchone() == (False,)
+
+    deleted = client.post(f"/devices/{device_id}/delete", data={"csrf_token": token})
+    assert deleted.status_code == 303
+    assert client.get(f"/devices/{device_id}/edit").status_code == 404
 
 
 async def test_collector_with_real_repository_end_to_end() -> None:
-    good = _device("good")
-    bad = _device("bad", host="192.0.2.2")
-    config = AppConfig(devices=[good, bad], poll_interval_seconds=60)
-    clock_values = [T0, T0 + timedelta(seconds=60)]
-    current = {"now": clock_values[0]}
-
-    def clock() -> datetime:
-        return current["now"]
-
-    snmp = _FakeSnmp(
+    repo = _repo()
+    await repo.create_device(_device("good"), enabled=True)
+    await repo.create_device(_device("bad", host="192.0.2.2"), enabled=True)
+    clock = FakeClock(T0)
+    snmp = FakeSnmp(
         {
             "good": [
                 FetchResult(
@@ -416,20 +828,31 @@ async def test_collector_with_real_repository_end_to_end() -> None:
             "bad": [SnmpError("SNMP: timeout")],
         }
     )
-    repo = Repository(SETTINGS)
-    collector = TrafficCollector(config, repo, snmp, clock=clock, monotonic=lambda: 0.0)
+    collector = TrafficCollector(
+        AppConfig(poll_interval_seconds=60),
+        repo,
+        snmp,
+        CIPHER,
+        clock=clock,
+        monotonic=lambda: 0.0,
+    )
 
-    await collector.poll_due([good, bad])
-    current["now"] = clock_values[1]
-    await collector.poll_due([good, bad])
-    await repo.heartbeat(current["now"])
+    await collector.reload_devices()
+    targets = list(collector.devices.values())
+    await collector.poll_devices(targets)
+    clock.advance(60)
+    await collector.poll_devices(targets)
+    await repo.heartbeat(clock.now)
 
     with _connect() as conn:
         devices = conn.execute(
-            "SELECT d.name, d.enabled, i.name, i.present FROM devices d "
-            "LEFT JOIN interfaces i ON i.device_id = d.id ORDER BY d.name"
+            "SELECT d.name, d.enabled, d.port, d.snmp_version, i.name, i.present "
+            "FROM devices d LEFT JOIN interfaces i ON i.device_id = d.id ORDER BY d.name"
         ).fetchall()
-        assert devices == [("bad", True, None, None), ("good", True, "ether1", True)]
+        assert devices == [
+            ("bad", True, 161, "v2c", None, None),
+            ("good", True, 161, "v2c", "ether1", True),
+        ]
 
         rows = conn.execute(
             "SELECT s.time, s.in_bps, s.utilization_in_pct FROM samples s "

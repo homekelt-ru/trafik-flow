@@ -1,0 +1,104 @@
+{% extends "layout.html" %}
+{% block title %}Устройства — Trafik Flow{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Устройства</h1>
+    <p class="lede">Адреса, SNMP-доступы и фильтры интерфейсов. Коллектор забирает изменения из базы автоматически — перезапускать его не нужно.</p>
+  </div>
+  <a class="btn btn--primary" href="/devices/new">Добавить устройство</a>
+</div>
+
+{% if devices %}
+<div class="fleet-line" aria-label="Сводка по устройствам">
+  <span class="fleet-total">Всего <strong>{{ counts.total }}</strong></span>
+  <span class="fleet-item"><span class="led led--online" aria-hidden="true"></span>В работе <strong>{{ counts.online }}</strong></span>
+  <span class="fleet-item"><span class="led led--pending" aria-hidden="true"></span>Ожидают опроса <strong>{{ counts.pending }}</strong></span>
+  <span class="fleet-item"><span class="led led--error" aria-hidden="true"></span>С ошибками <strong>{{ counts.error }}</strong></span>
+  <span class="fleet-item"><span class="led led--disabled" aria-hidden="true"></span>Отключены <strong>{{ counts.disabled }}</strong></span>
+</div>
+
+<section class="device-panel" aria-label="Список устройств">
+  {% for d in devices %}
+  <article class="device-row device-row--{{ d.state }}">
+    <div class="device-row__signal" aria-hidden="true">
+      <span class="port-mark"><span class="led led--{{ d.state }}"></span></span>
+    </div>
+
+    <div class="device-row__main">
+      <div class="device-row__title">
+        <h2>{{ d.name }}</h2>
+        <span class="tag">{{ d.snmp_label }}</span>
+      </div>
+
+      <div class="device-row__endpoint">
+        <span class="endpoint">{{ d.host }}<span class="endpoint__colon">:</span>{{ d.port }}</span>
+        {% if d.poll_interval_seconds %}
+        <span class="meta">интервал {{ '%g'|format(d.poll_interval_seconds) }} с</span>
+        {% else %}
+        <span class="meta">интервал по умолчанию</span>
+        {% endif %}
+        {% if d.include_patterns %}
+        <span class="meta">фильтр: {{ d.include_patterns|length }} вкл.</span>
+        {% endif %}
+        {% if d.exclude_patterns %}
+        <span class="meta">{{ d.exclude_patterns|length }} искл.</span>
+        {% endif %}
+      </div>
+
+      <div class="device-row__status">
+        {% if d.state == 'online' %}
+        <span class="status-line"><strong>Опрос успешен</strong> · последние данные {{ d.status.last_success_at|datetime_utc }}</span>
+        {% elif d.state == 'error' %}
+          {% if d.config_error %}
+          <span class="status-line"><strong>Ошибка настроек</strong> · {{ d.config_error }}</span>
+          {% else %}
+          <span class="status-line"><strong>Ошибка опроса</strong> · {{ d.status.last_error }}</span>
+          {% endif %}
+          {% if d.status.last_success_at %}
+          <span class="status-meta">Последний успешный опрос: {{ d.status.last_success_at|datetime_utc }}</span>
+          {% endif %}
+        {% elif d.state == 'pending' %}
+        <span class="status-line"><strong>Ожидает первого опроса</strong> · коллектор ещё не присылал данные</span>
+        {% else %}
+        <span class="status-line"><strong>Опрос отключён</strong> · устройство не опрашивается</span>
+          {% if d.status.last_success_at %}
+          <span class="status-meta">Последний успешный опрос: {{ d.status.last_success_at|datetime_utc }}</span>
+          {% endif %}
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="device-row__actions">
+      <a class="btn btn--ghost btn--sm" href="/devices/{{ d.id }}/edit">Изменить</a>
+      <form method="post" action="/devices/{{ d.id }}/test" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="btn btn--ghost btn--sm" type="submit">Проверить</button>
+      </form>
+      <form method="post" action="/devices/{{ d.id }}/toggle" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="btn btn--ghost btn--sm" type="submit">{{ 'Отключить' if d.enabled else 'Включить' }}</button>
+      </form>
+      <form method="post" action="/devices/{{ d.id }}/delete" class="inline-form" data-confirm="Удалить устройство «{{ d.name }}»? Вся история замеров по нему будет удалена без возможности восстановления.">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="btn btn--danger btn--sm" type="submit">Удалить</button>
+      </form>
+    </div>
+  </article>
+  {% endfor %}
+</section>
+{% else %}
+<section class="empty-state">
+  <div class="port-strip" aria-hidden="true">
+    <span class="port-mark"><span class="led led--online"></span></span>
+    <span class="port-mark"><span class="led led--pending"></span></span>
+    <span class="port-mark"><span class="led led--idle"></span></span>
+    <span class="port-mark"><span class="led led--idle"></span></span>
+  </div>
+  <h2>Ни одного устройства</h2>
+  <p>Добавьте MikroTik или Cisco: укажите адрес, порт SNMP и доступ. После сохранения коллектор опросит устройство в течение нескольких секунд.</p>
+  <a class="btn btn--primary" href="/devices/new">Добавить устройство</a>
+  <p class="empty-state__hint">Если раньше устройства были описаны в <code>collector.yaml</code>, они переносятся в базу автоматически при первом запуске коллектора.</p>
+</section>
+{% endif %}
+{% endblock %}

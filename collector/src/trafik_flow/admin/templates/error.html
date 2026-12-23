@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} — Trafik Flow{% endblock %}
+{% block body %}
+<main class="error-page">
+  <section class="error-card">
+    <span class="error-code">{{ status_code }}</span>
+    <h1>{{ title }}</h1>
+    <p>{{ detail }}</p>
+    {% if user %}
+    <a class="btn btn--primary" href="/devices">К списку устройств</a>
+    {% else %}
+    <a class="btn btn--primary" href="/login">Ко входу</a>
+    {% endif %}
+  </section>
+</main>
+{% endblock %}

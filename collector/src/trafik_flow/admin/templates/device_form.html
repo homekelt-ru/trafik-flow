@@ -1,0 +1,272 @@
+{% extends "layout.html" %}
+{% block title %}{{ 'Настройки устройства' if is_edit else 'Новое устройство' }} — Trafik Flow{% endblock %}
+{% macro select_options(items, selected) %}{% for item in items %}<option value="{{ item }}"{% if item == selected %} selected{% endif %}>{{ item }}</option>{% endfor %}{% endmacro %}
+{% macro error_for(name) %}{% if errors.get(name) %}<p class="field-error" id="error-{{ name }}">{{ errors[name] }}</p>{% endif %}{% endmacro %}
+{% block content %}
+<div class="page-head page-head--form">
+  <div>
+    <a class="back-link" href="/devices">К списку устройств</a>
+    <h1>{{ 'Настройки устройства' if is_edit else 'Новое устройство' }}</h1>
+    <p class="lede">
+      {% if is_edit %}
+      Параметры подключения «{{ stored.name }}». Пустые поля секретов сохраняют текущие значения.
+      {% else %}
+      Укажите адрес и доступ к SNMP. Интервалы и фильтры можно оставить пустыми — тогда действуют значения по умолчанию.
+      {% endif %}
+    </p>
+  </div>
+</div>
+
+{% if errors.get('_form') %}
+<div class="flash flash--error" role="alert">
+  <span class="flash__dot" aria-hidden="true"></span>
+  <span>{{ errors['_form'] }}</span>
+</div>
+{% elif errors %}
+<div class="flash flash--error" role="alert">
+  <span class="flash__dot" aria-hidden="true"></span>
+  <span>Форма не сохранена: исправьте отмеченные поля и отправьте её снова.</span>
+</div>
+{% endif %}
+
+<form method="post" action="{{ form_action }}" class="form-layout" data-device-form>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  {% if is_edit %}<input type="hidden" name="version" value="{{ version }}">{% endif %}
+
+  <div class="form-main">
+    <section class="form-section" aria-labelledby="section-device">
+      <div class="form-section__head">
+        <h2 id="section-device">Устройство</h2>
+        <p>Имя для дашбордов и сетевой адрес, по которому коллектор обращается к SNMP-агенту.</p>
+      </div>
+
+      <div class="field-grid field-grid--2">
+        <div class="field field--wide">
+          <label for="name">Имя устройства</label>
+          <input class="input{% if errors.get('name') %} input--error{% endif %}" id="name" name="name" type="text"
+                 value="{{ values.name }}" maxlength="128" autocomplete="off" spellcheck="false"
+                 placeholder="mikrotik-edge"{% if errors.get('name') %} aria-invalid="true" aria-describedby="error-name"{% endif %}>
+          <p class="field__hint">Используется в списке устройств, на дашбордах и в логах коллектора.</p>
+          {{ error_for('name') }}
+        </div>
+
+        <div class="field">
+          <label for="host">Адрес</label>
+          <input class="input input--mono{% if errors.get('host') %} input--error{% endif %}" id="host" name="host" type="text"
+                 value="{{ values.host }}" autocomplete="off" spellcheck="false" autocapitalize="off"
+                 placeholder="192.168.88.1 или router.example.com"{% if errors.get('host') %} aria-invalid="true" aria-describedby="error-host"{% endif %}>
+          {{ error_for('host') }}
+          <p class="field__hint">IP-адрес или DNS-имя без схемы http://.</p>
+        </div>
+
+        <div class="field">
+          <label for="port">UDP-порт SNMP</label>
+          <input class="input input--mono{% if errors.get('port') %} input--error{% endif %}" id="port" name="port" type="text"
+                 value="{{ values.port }}" inputmode="numeric" autocomplete="off"
+                 placeholder="161"{% if errors.get('port') %} aria-invalid="true" aria-describedby="error-port"{% endif %}>
+          {{ error_for('port') }}
+          <p class="field__hint">Порт на устройстве. По умолчанию 161; укажите свой, если SNMP доступен на другом порту.</p>
+        </div>
+      </div>
+
+      <div class="check-row">
+        <input id="enabled" name="enabled" type="checkbox" value="1"{% if values.enabled %} checked{% endif %}>
+        <div>
+          <label for="enabled">Опрашивать устройство</label>
+          <p class="field__hint">Снимите галочку, чтобы остановить сбор, сохранив историю и настройки.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="form-section" aria-labelledby="section-snmp">
+      <div class="form-section__head">
+        <h2 id="section-snmp">Доступ по SNMP</h2>
+        <p>Учётные данные только на чтение. Секреты шифруются и не возвращаются в браузер после сохранения.</p>
+      </div>
+
+      <div class="field">
+        <span class="field__label" id="snmp-version-label">Версия SNMP</span>
+        <div class="segmented" role="radiogroup" aria-labelledby="snmp-version-label">
+          <label>
+            <input type="radio" name="snmp_version" value="v2c"{% if values.snmp_version != 'v3' %} checked{% endif %}>
+            <span>v2c</span>
+          </label>
+          <label>
+            <input type="radio" name="snmp_version" value="v3"{% if values.snmp_version == 'v3' %} checked{% endif %}>
+            <span>v3</span>
+          </label>
+        </div>
+        {{ error_for('snmp_version') }}
+      </div>
+
+      <div class="snmp-panel" data-snmp-panel="v2c">
+        <div class="field">
+          <div class="field__label-row">
+            <label for="community">Community</label>
+            {% if existing_secrets.community %}<span class="saved-mark">сохранён</span>{% endif %}
+          </div>
+          <input class="input{% if errors.get('community') %} input--error{% endif %}" id="community" name="community" type="password"
+                 value="" autocomplete="off" placeholder="{{ 'Сохранён — оставьте пустым, чтобы не менять' if existing_secrets.community else 'Только чтение, например mikrotik-ro' }}"
+                 {% if errors.get('community') %}aria-invalid="true" aria-describedby="error-community"{% endif %}>
+          {{ error_for('community') }}
+          <p class="field__hint">Строка community из настроек SNMP на устройстве.</p>
+        </div>
+      </div>
+
+      <div class="snmp-panel" data-snmp-panel="v3">
+        <div class="field-grid field-grid--2">
+          <div class="field">
+            <label for="v3_username">Пользователь</label>
+            <input class="input{% if errors.get('v3_username') %} input--error{% endif %}" id="v3_username" name="v3_username" type="text"
+                   value="{{ values.v3_username }}" autocomplete="off" spellcheck="false" placeholder="monitor"
+                   {% if errors.get('v3_username') %}aria-invalid="true" aria-describedby="error-v3_username"{% endif %}>
+            {{ error_for('v3_username') }}
+          </div>
+          <div class="field">
+            <label for="v3_context_name">Контекст</label>
+            <input class="input input--mono{% if errors.get('v3_context_name') %} input--error{% endif %}" id="v3_context_name" name="v3_context_name" type="text"
+                   value="{{ values.v3_context_name }}" maxlength="32" autocomplete="off" spellcheck="false" placeholder="обычно не заполняется"
+                   {% if errors.get('v3_context_name') %}aria-invalid="true" aria-describedby="error-v3_context_name"{% endif %}>
+            {{ error_for('v3_context_name') }}
+            <p class="field__hint">Необязательное имя контекста. На Cisco обычно пустое.</p>
+          </div>
+        </div>
+
+        <div class="field-grid">
+          <div class="field">
+            <label for="v3_security_level">Уровень безопасности</label>
+            <select class="input{% if errors.get('v3_security_level') %} input--error{% endif %}" id="v3_security_level" name="v3_security_level">
+              <option value="authPriv"{% if values.v3_security_level == 'authPriv' %} selected{% endif %}>authPriv — аутентификация и шифрование</option>
+              <option value="authNoPriv"{% if values.v3_security_level == 'authNoPriv' %} selected{% endif %}>authNoPriv — только аутентификация</option>
+              <option value="noAuthNoPriv"{% if values.v3_security_level == 'noAuthNoPriv' %} selected{% endif %}>noAuthNoPriv — без защиты</option>
+            </select>
+            {{ error_for('v3_security_level') }}
+          </div>
+        </div>
+
+        <div class="field-grid field-grid--2" data-level-needs="auth">
+          <div class="field">
+            <label for="auth_protocol">Аутентификация</label>
+            <select class="input input--mono{% if errors.get('auth_protocol') %} input--error{% endif %}" id="auth_protocol" name="auth_protocol">
+              {{ select_options(auth_protocols, values.auth_protocol) }}
+            </select>
+            {{ error_for('auth_protocol') }}
+            <p class="field__hint">Для старых версий IOS подойдёт SHA, для новых — SHA256.</p>
+          </div>
+          <div class="field">
+            <div class="field__label-row">
+              <label for="auth_password">Пароль аутентификации</label>
+              {% if existing_secrets.auth_password %}<span class="saved-mark">сохранён</span>{% endif %}
+            </div>
+            <input class="input{% if errors.get('auth_password') %} input--error{% endif %}" id="auth_password" name="auth_password" type="password"
+                   value="" autocomplete="new-password" placeholder="{{ 'Сохранён — оставьте пустым, чтобы не менять' if existing_secrets.auth_password else 'Не короче 8 символов' }}"
+                   {% if errors.get('auth_password') %}aria-invalid="true" aria-describedby="error-auth_password"{% endif %}>
+            {{ error_for('auth_password') }}
+          </div>
+        </div>
+
+        <div class="field-grid field-grid--2" data-level-needs="priv">
+          <div class="field">
+            <label for="priv_protocol">Шифрование</label>
+            <select class="input input--mono{% if errors.get('priv_protocol') %} input--error{% endif %}" id="priv_protocol" name="priv_protocol">
+              {{ select_options(priv_protocols, values.priv_protocol) }}
+            </select>
+            {{ error_for('priv_protocol') }}
+            <p class="field__hint">AES128 совместим с большинством устройств; AES192/AES256 — вариант Blumenthal для Cisco.</p>
+          </div>
+          <div class="field">
+            <div class="field__label-row">
+              <label for="priv_password">Пароль шифрования</label>
+              {% if existing_secrets.priv_password %}<span class="saved-mark">сохранён</span>{% endif %}
+            </div>
+            <input class="input{% if errors.get('priv_password') %} input--error{% endif %}" id="priv_password" name="priv_password" type="password"
+                   value="" autocomplete="new-password" placeholder="{{ 'Сохранён — оставьте пустым, чтобы не менять' if existing_secrets.priv_password else 'Не короче 8 символов' }}"
+                   {% if errors.get('priv_password') %}aria-invalid="true" aria-describedby="error-priv_password"{% endif %}>
+            {{ error_for('priv_password') }}
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="form-section" aria-labelledby="section-poll">
+      <div class="form-section__head">
+        <h2 id="section-poll">Опрос</h2>
+        <p>Пустое поле означает значение по умолчанию: интервал 60 секунд, таймаут 3 секунды, 2 повтора.</p>
+      </div>
+
+      <div class="field-grid field-grid--3">
+        <div class="field">
+          <label for="poll_interval_seconds">Интервал опроса, с</label>
+          <input class="input input--mono{% if errors.get('poll_interval_seconds') %} input--error{% endif %}" id="poll_interval_seconds" name="poll_interval_seconds" type="text"
+                 value="{{ values.poll_interval_seconds }}" inputmode="decimal" autocomplete="off" placeholder="60"
+                 {% if errors.get('poll_interval_seconds') %}aria-invalid="true" aria-describedby="error-poll_interval_seconds"{% endif %}>
+          {{ error_for('poll_interval_seconds') }}
+        </div>
+        <div class="field">
+          <label for="timeout_seconds">Таймаут SNMP, с</label>
+          <input class="input input--mono{% if errors.get('timeout_seconds') %} input--error{% endif %}" id="timeout_seconds" name="timeout_seconds" type="text"
+                 value="{{ values.timeout_seconds }}" inputmode="decimal" autocomplete="off" placeholder="3"
+                 {% if errors.get('timeout_seconds') %}aria-invalid="true" aria-describedby="error-timeout_seconds"{% endif %}>
+          {{ error_for('timeout_seconds') }}
+        </div>
+        <div class="field">
+          <label for="retries">Повторы SNMP</label>
+          <input class="input input--mono{% if errors.get('retries') %} input--error{% endif %}" id="retries" name="retries" type="text"
+                 value="{{ values.retries }}" inputmode="numeric" autocomplete="off" placeholder="2"
+                 {% if errors.get('retries') %}aria-invalid="true" aria-describedby="error-retries"{% endif %}>
+          {{ error_for('retries') }}
+        </div>
+      </div>
+      <p class="field__hint field__hint--block">Максимальное ожидание одного SNMP-запроса: таймаут × (повторы + 1). Для устройств с большим числом интерфейсов интервал можно увеличить.</p>
+    </section>
+
+    <section class="form-section" aria-labelledby="section-filters">
+      <div class="form-section__head">
+        <h2 id="section-filters">Интерфейсы</h2>
+        <p>Фильтры проверяются по имени, описанию и alias интерфейса без учёта регистра. Пустой список означает «все интерфейсы».</p>
+      </div>
+
+      <div class="field-grid field-grid--2">
+        <div class="field">
+          <label for="include_patterns">Включаемые интерфейсы</label>
+          <textarea class="input input--mono input--textarea{% if errors.get('include_patterns') %} input--error{% endif %}" id="include_patterns" name="include_patterns"
+                    rows="4" spellcheck="false" placeholder="^(ether|sfp|bonding)"
+                    {% if errors.get('include_patterns') %}aria-invalid="true" aria-describedby="error-include_patterns"{% endif %}>{{ values.include_patterns }}</textarea>
+          {{ error_for('include_patterns') }}
+          <p class="field__hint">По одному регулярному выражению на строку.</p>
+        </div>
+        <div class="field">
+          <label for="exclude_patterns">Исключаемые интерфейсы</label>
+          <textarea class="input input--mono input--textarea{% if errors.get('exclude_patterns') %} input--error{% endif %}" id="exclude_patterns" name="exclude_patterns"
+                    rows="4" spellcheck="false" placeholder="mgmt"
+                    {% if errors.get('exclude_patterns') %}aria-invalid="true" aria-describedby="error-exclude_patterns"{% endif %}>{{ values.exclude_patterns }}</textarea>
+          {{ error_for('exclude_patterns') }}
+          <p class="field__hint">Имеют приоритет над включаемыми.</p>
+        </div>
+      </div>
+    </section>
+
+    <div class="form-actions">
+      <button class="btn btn--primary" type="submit">{{ 'Сохранить изменения' if is_edit else 'Сохранить устройство' }}</button>
+      <a class="btn btn--ghost" href="/devices">Отмена</a>
+      <span class="form-actions__note">Проверить подключение можно кнопкой «Проверить» в списке устройств.</span>
+    </div>
+  </div>
+
+  <aside class="connection-preview" aria-label="Сводка подключения">
+    <div class="connection-preview__head">
+      <span class="port-mark"><span class="led led--preview" data-preview-led></span></span>
+      <span>Как подключится коллектор</span>
+    </div>
+    <div class="preview-endpoint" data-preview-endpoint>{{ values.host or 'адрес не указан' }}:{{ values.port or '161' }}</div>
+    <dl class="preview-facts">
+      <div><dt>Имя</dt><dd data-preview-name>{{ values.name or 'Без имени' }}</dd></div>
+      <div><dt>Протокол</dt><dd data-preview-protocol>{% if values.snmp_version == 'v3' %}SNMP v3 · {{ values.v3_security_level }}{% else %}SNMP v2c{% endif %}</dd></div>
+      <div><dt>Интервал</dt><dd data-preview-interval>{% if values.poll_interval_seconds %}{{ values.poll_interval_seconds }} с{% else %}60 с (по умолчанию){% endif %}</dd></div>
+      <div><dt>Режим</dt><dd data-preview-state>{% if values.enabled %}Будет опрашиваться{% else %}Опрос отключён{% endif %}</dd></div>
+    </dl>
+    <p class="preview-note">Коллектор проверяет базу каждые несколько секунд: новые и изменённые устройства он берёт в работу без перезапуска.</p>
+    <p class="preview-note">Секреты хранятся в базе в зашифрованном виде и не показываются после сохранения.</p>
+  </aside>
+</form>
+{% endblock %}

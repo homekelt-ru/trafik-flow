@@ -10,31 +10,41 @@ requires-python = ">=3.11"
 dependencies = [
     "alembic>=1.14,<2",
     "cryptography==51.0.1",
+    "fastapi==0.168.4",
+    "itsdangerous==2.2.0",
+    "jinja2==3.1.6",
     "psycopg[binary]==3.3.10",
     "pydantic==2.14.4",
     "pysnmp==7.1.38",
+    "python-multipart==0.0.37",
     "PyYAML>=6.0,<7",
+    "uvicorn==0.58.0",
 ]
 
 [project.optional-dependencies]
 dev = [
+    "httpx2==2.18.1",
     "pytest>=8,<10",
     "pytest-asyncio>=0.24,<2",
 ]
 
 [project.scripts]
 trafik-collector = "trafik_flow.main:main"
+trafik-admin = "trafik_flow.admin.app:main"
 trafik-apply-policies = "trafik_flow.policies:main"
 trafik-healthcheck = "trafik_flow.healthcheck:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"trafik_flow.admin" = ["templates/*.html", "static/*", "static/fonts/*"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "tests"]
 markers = [
     "integration: требует доступную TimescaleDB (переменная TEST_DATABASE_URL)",
 ]

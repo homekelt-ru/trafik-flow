@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Вход в админ-панель — Trafik Flow{% endblock %}
+{% block body_class %}login-page{% endblock %}
+{% block body %}
+<div class="login-shell">
+  <section class="login-intro">
+    <div class="brand brand--light">
+      <span class="brand__mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <span class="brand__text">
+        <strong>Trafik Flow</strong>
+        <span>подключения устройств</span>
+      </span>
+    </div>
+
+    <div class="login-intro__copy">
+      <h1>Подключения устройств в одном месте</h1>
+      <p>Здесь задаются адреса, SNMP-доступы и фильтры интерфейсов MikroTik и Cisco. Коллектор забирает изменения из базы и сразу берёт их в работу.</p>
+      <ul class="login-points">
+        <li>Адрес и UDP-порт SNMP у каждого устройства свои</li>
+        <li>Пароли и community шифруются перед сохранением</li>
+        <li>Кнопка «Проверить» показывает ответ устройства до начала сбора</li>
+      </ul>
+    </div>
+
+    <div class="port-strip port-strip--intro" aria-hidden="true">
+      <span class="port-mark"><span class="led led--online"></span></span>
+      <span class="port-mark"><span class="led led--online"></span></span>
+      <span class="port-mark"><span class="led led--pending"></span></span>
+      <span class="port-mark"><span class="led led--idle"></span></span>
+      <span class="port-mark"><span class="led led--idle"></span></span>
+      <span class="port-mark"><span class="led led--idle"></span></span>
+    </div>
+  </section>
+
+  <section class="login-card">
+    <div class="login-card__inner">
+      <h2>Вход в админ-панель</h2>
+      <p class="login-card__hint">Используйте логин и пароль из переменных <code>ADMIN_USERNAME</code> и <code>ADMIN_PASSWORD</code> в файле <code>.env</code>.</p>
+
+      {% if login_error %}
+      <div class="flash flash--error" role="alert">
+        <span class="flash__dot" aria-hidden="true"></span>
+        <span>{{ login_error }}</span>
+      </div>
+      {% endif %}
+
+      <form method="post" action="/login" class="form-stack">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="next" value="{{ next }}">
+        <div class="field">
+          <label for="username">Логин</label>
+          <input class="input" id="username" name="username" type="text" value="{{ username }}"
+                 autocomplete="username" autocapitalize="off" spellcheck="false" autofocus>
+        </div>
+        <div class="field">
+          <label for="password">Пароль</label>
+          <input class="input" id="password" name="password" type="password" value="" autocomplete="current-password">
+        </div>
+        <button class="btn btn--primary btn--wide" type="submit">Войти</button>
+      </form>
+    </div>
+  </section>
+</div>
+{% endblock %}
