@@ -154,6 +154,35 @@ def test_requires_login_and_healthz_is_public() -> None:
     assert client.get("/healthz").status_code == 503
 
 
+def test_dashboard_pages_require_login_and_render() -> None:
+    cipher = make_cipher()
+    repo = InMemoryRepository(cipher)
+    client = make_client(repo)
+    for path in ("/overview", "/traffic", "/flows", "/flows?period=24h"):
+        response = client.get(path)
+        assert response.status_code == 303
+        assert response.headers["location"].startswith("/login?next=")
+
+    login(client)
+    overview = client.get("/overview")
+    assert overview.status_code == 200
+    assert "Обзор" in overview.text
+    assert "Устройства" in overview.text
+
+    traffic = client.get("/traffic")
+    assert traffic.status_code == 200
+    assert "Интерфейсы" in traffic.text
+
+    flows = client.get("/flows")
+    assert flows.status_code == 200
+    assert "Анализ потоков" in flows.text
+    assert "NetFlow v5, NetFlow v9 и IPFIX" in flows.text
+    assert "Экспортёры NetFlow / IPFIX" in flows.text
+    flows_with_period = client.get("/flows?period=24h")
+    assert flows_with_period.status_code == 200
+    assert "за 24 часа" in flows_with_period.text
+
+
 def test_login_wrong_credentials_and_success_logout() -> None:
     cipher = make_cipher()
     repo = InMemoryRepository(cipher)

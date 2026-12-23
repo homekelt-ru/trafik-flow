@@ -2,13 +2,19 @@
 {% block body %}
 <header class="topbar">
   <div class="topbar__inner">
-    <a class="brand" href="/devices" aria-label="Trafik Flow — список устройств">
+    <a class="brand" href="/overview" aria-label="Trafik Flow — обзор">
       <span class="brand__mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
       <span class="brand__text">
         <strong>Trafik Flow</strong>
-        <span>подключения устройств</span>
+        <span>анализ сетевого трафика</span>
       </span>
     </a>
+    <nav class="topnav" aria-label="Разделы">
+      <a class="topnav__link{% if request.url.path == '/overview' %} topnav__link--active{% endif %}" href="/overview">Обзор</a>
+      <a class="topnav__link{% if request.url.path == '/traffic' %} topnav__link--active{% endif %}" href="/traffic">Интерфейсы</a>
+      <a class="topnav__link{% if request.url.path == '/flows' %} topnav__link--active{% endif %}" href="/flows">Потоки</a>
+      <a class="topnav__link{% if request.url.path.startswith('/devices') %} topnav__link--active{% endif %}" href="/devices">Устройства</a>
+    </nav>
     <div class="topbar__side">
       <span class="topbar__user">Вы вошли как <strong>{{ user }}</strong></span>
       <form method="post" action="/logout" class="inline-form">
@@ -30,7 +36,7 @@
 </main>
 
 <footer class="footer">
-  <span>Trafik Flow — настройки подключений MikroTik и Cisco</span>
+  <span>Trafik Flow — SNMP, NetFlow и IPFIX в одной панели</span>
   <span>Изменения применяются без перезапуска коллектора</span>
 </footer>
 {% endblock %}

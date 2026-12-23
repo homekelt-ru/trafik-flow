@@ -1,0 +1,263 @@
+{% extends "layout.html" %}
+{% block title %}Потоки — Trafik Flow{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Анализ потоков</h1>
+    <p class="lede">NetFlow v5, NetFlow v9 и IPFIX по UDP на порту <strong>{{ flow_port }}</strong>: разбор по протоколам, источникам, назначениям, портам и диалогам.</p>
+  </div>
+  <form method="get" action="/flows" class="inline-period">
+    <label for="flow-period" class="sr-only">Период</label>
+    <select id="flow-period" class="input" name="period">
+      {% for p in periods %}
+      <option value="{{ p.key }}"{% if p.active %} selected{% endif %}>{{ p.label }}</option>
+      {% endfor %}
+    </select>
+    <button class="btn btn--ghost btn--sm" type="submit">Показать</button>
+  </form>
+</div>
+
+<section class="stat-grid stat-grid--six" aria-label="Сводка по потокам">
+  <article class="stat-card">
+    <span class="stat-card__label">Объём трафика</span>
+    <strong class="stat-card__value stat-card__value--small">{{ summary.bytes_text }}</strong>
+    <span class="stat-card__hint">за {{ period_label }}</span>
+  </article>
+  <article class="stat-card">
+    <span class="stat-card__label">Пакетов</span>
+    <strong class="stat-card__value stat-card__value--small">{{ summary.packets_text }}</strong>
+    <span class="stat-card__hint">записей потоков: {{ summary.flows_text }}</span>
+  </article>
+  <article class="stat-card">
+    <span class="stat-card__label">Источников</span>
+    <strong class="stat-card__value">{{ summary.sources }}</strong>
+    <span class="stat-card__hint">уникальных IP</span>
+  </article>
+  <article class="stat-card">
+    <span class="stat-card__label">Назначений</span>
+    <strong class="stat-card__value">{{ summary.destinations }}</strong>
+    <span class="stat-card__hint">уникальных IP</span>
+  </article>
+  <article class="stat-card">
+    <span class="stat-card__label">Протоколов</span>
+    <strong class="stat-card__value">{{ summary.protocols }}</strong>
+    <span class="stat-card__hint">L3 протоколы</span>
+  </article>
+  <article class="stat-card">
+    <span class="stat-card__label">Экспортёров</span>
+    <strong class="stat-card__value">{{ summary.exporters }}</strong>
+    <span class="stat-card__hint">источники flow-данных</span>
+  </article>
+</section>
+
+{% if not has_data %}
+<section class="empty-state">
+  <h2>Потоков за период {{ period_label }} нет</h2>
+  <p>Настройте на роутере экспорт NetFlow/IPFIX на адрес <code>&lt;IP-сервера&gt;:{{ flow_port }}</code> (UDP), выберите интерфейс с трафиком и подождите 15–30 секунд — MikroTik отправляет записи после inactive/active timeout.</p>
+  <p class="empty-state__hint">MikroTik: <strong>IP → Traffic Flow</strong>, Enabled, интерфейс, вкладка Targets: адрес сервера, порт {{ flow_port }}, Version 9. Cisco: <code>ip flow-export destination &lt;IP&gt; {{ flow_port }}</code> и <code>ip flow-export version 9</code>.</p>
+</section>
+{% else %}
+<section class="panel">
+  <div class="panel__head">
+    <div>
+      <h2>Трафик по протоколам</h2>
+      <p>Скорость по протоколам за {{ period_label }} (окно {{ bucket_seconds }} с). Наведите на график, чтобы увидеть значения в легенде.</p>
+    </div>
+  </div>
+  <div class="chart-box">{{ flow_chart }}</div>
+</section>
+
+<div class="grid-2">
+  <section class="panel">
+    <div class="panel__head">
+      <div>
+        <h2>Протоколы</h2>
+        <p>Объём, пакеты и число источников/назначений по каждому протоколу.</p>
+      </div>
+    </div>
+    <div class="chart-box">{{ protocol_chart }}</div>
+    <div class="table-wrap">
+      <table class="data-table data-table--compact">
+        <thead>
+          <tr><th>Протокол</th><th>Объём</th><th>Доля</th><th>Пакетов</th><th>Источников</th><th>Назначений</th></tr>
+        </thead>
+        <tbody>
+          {% for row in protocol_rows %}
+          <tr>
+            <td><strong>{{ row.name }}</strong> <span class="meta">/ {{ row.protocol }}</span></td>
+            <td class="mono">{{ row.bytes_text }}</td>
+            <td class="mono">{{ row.share_pct|format_percent }}</td>
+            <td class="mono">{{ row.packets_text }}</td>
+            <td class="mono">{{ row.sources }}</td>
+            <td class="mono">{{ row.destinations }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel__head">
+      <div>
+        <h2>Порты назначения</h2>
+        <p>Куда идёт трафик: порт назначения и транспортный протокол.</p>
+      </div>
+    </div>
+    <div class="chart-box">{{ port_chart }}</div>
+    <div class="table-wrap">
+      <table class="data-table data-table--compact">
+        <thead>
+          <tr><th>Порт</th><th>Протокол</th><th>Объём</th><th>Пакетов</th><th>Источников</th></tr>
+        </thead>
+        <tbody>
+          {% for row in port_rows %}
+          <tr>
+            <td class="mono">{{ row.dst_port if row.dst_port is not none else '—' }}</td>
+            <td>{{ row.protocol_name }}</td>
+            <td class="mono">{{ row.bytes_text }}</td>
+            <td class="mono">{{ row.packets_text }}</td>
+            <td class="mono">{{ row.sources_text }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<div class="grid-2">
+  <section class="panel">
+    <div class="panel__head">
+      <div>
+        <h2>Источники</h2>
+        <p>Кто отправил больше всего трафика.</p>
+      </div>
+    </div>
+    <div class="chart-box">{{ source_chart }}</div>
+    <div class="table-wrap">
+      <table class="data-table data-table--compact">
+        <thead><tr><th>Источник</th><th>Объём</th><th>Пакетов</th><th>Назначений</th></tr></thead>
+        <tbody>
+          {% for row in source_rows %}
+          <tr>
+            <td class="mono"><strong>{{ row.ip }}</strong></td>
+            <td class="mono">{{ row.bytes_text }}</td>
+            <td class="mono">{{ row.packets_text }}</td>
+            <td class="mono">{{ row.destinations }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel__head">
+      <div>
+        <h2>Назначения</h2>
+        <p>Кому адресовано больше всего трафика.</p>
+      </div>
+    </div>
+    <div class="chart-box">{{ destination_chart }}</div>
+    <div class="table-wrap">
+      <table class="data-table data-table--compact">
+        <thead><tr><th>Назначение</th><th>Объём</th><th>Пакетов</th><th>Источников</th></tr></thead>
+        <tbody>
+          {% for row in destination_rows %}
+          <tr>
+            <td class="mono"><strong>{{ row.ip }}</strong></td>
+            <td class="mono">{{ row.bytes_text }}</td>
+            <td class="mono">{{ row.packets_text }}</td>
+            <td class="mono">{{ row.sources }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<section class="panel">
+  <div class="panel__head">
+    <div>
+      <h2>Топ диалогов</h2>
+      <p>Крупнейшие пары «источник → назначение» с портами и протоколом.</p>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Источник</th>
+          <th>Порт</th>
+          <th>Назначение</th>
+          <th>Порт</th>
+          <th>Протокол</th>
+          <th>Объём</th>
+          <th>Пакетов</th>
+          <th>Потоков</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in conversation_rows %}
+        <tr>
+          <td class="mono">{{ row.src_ip }}</td>
+          <td class="mono">{{ row.src_port if row.src_port is not none else '—' }}</td>
+          <td class="mono">{{ row.dst_ip }}</td>
+          <td class="mono">{{ row.dst_port if row.dst_port is not none else '—' }}</td>
+          <td>{{ row.protocol_name }}</td>
+          <td class="mono">{{ row.bytes_text }}</td>
+          <td class="mono">{{ row.packets_text }}</td>
+          <td class="mono">{{ row.flows_text }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+<section class="panel" aria-labelledby="flow-exporters">
+  <div class="panel__head">
+    <div>
+      <h2 id="flow-exporters">Экспортёры NetFlow / IPFIX</h2>
+      <p>Кто и когда присылал flow-датаграммы на UDP-порт {{ flow_port }}. Если список пуст, пакеты не доходят до сервера.{% if exporters_limited %} Показаны последние 500 экспортёров.{% endif %}</p>
+    </div>
+  </div>
+  {% if exporters %}
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Экспортёр</th>
+          <th>Версия</th>
+          <th>Последний пакет (UTC)</th>
+          <th>Пакетов</th>
+          <th>Потоков</th>
+          <th>Ошибок разбора</th>
+          <th>Отброшено</th>
+          <th>Последняя ошибка</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for e in exporters %}
+        <tr>
+          <td class="mono"><strong>{{ e.exporter }}</strong>{% if e.exporter_id %} <span class="meta">/ {{ e.exporter_id }}</span>{% endif %}</td>
+          <td>{{ e.protocol_label }}</td>
+          <td class="mono">{{ e.last_seen_at|datetime_utc }}</td>
+          <td class="mono">{{ e.packets_text }}</td>
+          <td class="mono">{{ e.flows_text }}</td>
+          <td class="mono">{{ e.errors_text }}</td>
+          <td class="mono">{{ e.dropped_text }}</td>
+          <td class="cell-error">{{ e.last_error or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="panel__empty">Датаграммы ещё не поступали. Проверьте, что на роутере target указывает на <code>&lt;IP-сервера&gt;:{{ flow_port }}</code> (UDP), а порт открыт на firewall хоста.</p>
+  {% endif %}
+</section>
+{% endblock %}

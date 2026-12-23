@@ -407,6 +407,7 @@ class RetentionSettings:
     raw_days: int = 30
     hourly_days: int = 730
     compression_after_days: int = 7
+    flow_days: int = 30
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "RetentionSettings":
@@ -426,4 +427,60 @@ class RetentionSettings:
             raw_days=positive_int("RAW_RETENTION_DAYS", 30),
             hourly_days=positive_int("HOURLY_RETENTION_DAYS", 730),
             compression_after_days=positive_int("COMPRESSION_AFTER_DAYS", 7),
+            flow_days=positive_int("FLOW_RETENTION_DAYS", 30),
+        )
+
+
+@dataclass(frozen=True)
+class FlowSettings:
+    """Настройки UDP-приёмника NetFlow/IPFIX."""
+
+    listen_host: str = "0.0.0.0"
+    listen_port: int = 2055
+    flush_interval_seconds: float = 5.0
+    aggregation_seconds: int = 10
+    queue_size: int = 10000
+    max_pending_records: int = 200000
+    template_ttl_seconds: float = 1800.0
+    max_exporters: int = 2048
+    exporter_retention_days: int = 30
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "FlowSettings":
+        environment = os.environ if env is None else env
+
+        def positive_int(name: str, default: int) -> int:
+            raw = environment.get(name, str(default)).strip()
+            try:
+                value = int(raw)
+            except ValueError as exc:
+                raise ConfigError(f"{name} должен быть целым числом") from exc
+            if value < 1:
+                raise ConfigError(f"{name} должен быть положительным целым числом")
+            return value
+
+        def positive_float(name: str, default: float) -> float:
+            raw = environment.get(name, str(default)).strip()
+            try:
+                value = float(raw)
+            except ValueError as exc:
+                raise ConfigError(f"{name} должен быть числом") from exc
+            if not value > 0:
+                raise ConfigError(f"{name} должен быть положительным числом")
+            return value
+
+        listen_port = positive_int("FLOW_LISTEN_PORT", 2055)
+        if listen_port > 65535:
+            raise ConfigError("FLOW_LISTEN_PORT должен быть в диапазоне 1..65535")
+        listen_host = environment.get("FLOW_LISTEN_HOST", "0.0.0.0").strip() or "0.0.0.0"
+        return cls(
+            listen_host=listen_host,
+            listen_port=listen_port,
+            flush_interval_seconds=positive_float("FLOW_FLUSH_INTERVAL_SECONDS", 5.0),
+            aggregation_seconds=positive_int("FLOW_AGGREGATION_SECONDS", 10),
+            queue_size=positive_int("FLOW_QUEUE_SIZE", 10000),
+            max_pending_records=positive_int("FLOW_MAX_PENDING_RECORDS", 200000),
+            template_ttl_seconds=positive_float("FLOW_TEMPLATE_TTL_SECONDS", 1800.0),
+            max_exporters=positive_int("FLOW_MAX_EXPORTERS", 2048),
+            exporter_retention_days=positive_int("FLOW_EXPORTER_RETENTION_DAYS", 30),
         )

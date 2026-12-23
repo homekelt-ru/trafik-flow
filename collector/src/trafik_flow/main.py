@@ -11,8 +11,9 @@ from collections.abc import Sequence
 
 from .bootstrap import import_legacy_config
 from .collector import TrafficCollector
-from .config import AppConfig, ConfigError, DatabaseSettings
+from .config import AppConfig, ConfigError, DatabaseSettings, FlowSettings
 from .crypto import SecretCipher
+from .flow_receiver import FlowReceiver
 from .logging_config import configure_logging
 from .repository import Repository
 from .snmp import PysnmpBackend
@@ -20,7 +21,7 @@ from .snmp import PysnmpBackend
 logger = logging.getLogger(__name__)
 
 
-async def _run_forever(collector: TrafficCollector) -> None:
+async def _run_forever(collector: TrafficCollector, receiver: FlowReceiver) -> None:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -32,7 +33,34 @@ async def _run_forever(collector: TrafficCollector) -> None:
             loop.add_signal_handler(sig, request_stop)
         except (NotImplementedError, RuntimeError):  # pragma: no cover - не main thread / Windows
             pass
-    await collector.run_forever(stop)
+
+    snmp_task = asyncio.create_task(collector.run_forever(stop))
+    flow_task = asyncio.create_task(receiver.run(stop))
+    try:
+        done, _ = await asyncio.wait(
+            {snmp_task, flow_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        failure: BaseException | None = None
+        for task in done:
+            exc = task.exception()
+            if exc is not None:
+                failure = exc
+                break
+        stop.set()
+        results = await asyncio.gather(snmp_task, flow_task, return_exceptions=True)
+        if failure is not None:
+            raise failure
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(
+                result, asyncio.CancelledError
+            ):
+                raise result
+    finally:
+        stop.set()
+        for task in (snmp_task, flow_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(snmp_task, flow_task, return_exceptions=True)
 
 
 async def _run(
@@ -43,6 +71,7 @@ async def _run(
     backend: PysnmpBackend,
     config_path: str,
     once: bool,
+    flow_settings: FlowSettings | None = None,
 ) -> None:
     await import_legacy_config(repository, config_path)
     collector = TrafficCollector(
@@ -50,14 +79,18 @@ async def _run(
     )
     if once:
         await collector.run_once()
-    else:
-        await _run_forever(collector)
+        return
+    receiver = FlowReceiver(flow_settings or FlowSettings(), repository)
+    await _run_forever(collector, receiver)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="trafik-collector",
-        description="Сбор статистики трафика MikroTik и Cisco по SNMP",
+        description=(
+            "Сбор статистики интерфейсов MikroTik и Cisco по SNMP и приём "
+            "NetFlow v5/v9/IPFIX"
+        ),
     )
     parser.add_argument(
         "--config",
@@ -84,6 +117,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         database = DatabaseSettings.from_env()
         cipher = SecretCipher.from_env()
+        flow_settings = FlowSettings.from_env()
     except ConfigError as exc:
         logger.error("Ошибка конфигурации: %s", exc)
         return 2
@@ -98,6 +132,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 backend=backend,
                 config_path=args.config,
                 once=args.once,
+                flow_settings=flow_settings,
             )
         )
     except ConfigError as exc:

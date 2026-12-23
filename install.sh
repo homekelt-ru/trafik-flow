@@ -3,8 +3,9 @@
 #
 # Что делает:
 #   1. Создаёт .env из .env.example и автоматически генерирует все пароли и ключи
-#      (БД, Grafana, админ-панель, SECRETS_KEY, ADMIN_SESSION_SECRET).
-#   2. Спрашивает порты админ-панели и Grafana (можно задать параметрами).
+#      (БД, админ-панель, SECRETS_KEY, ADMIN_SESSION_SECRET).
+#   2. Спрашивает TCP-порт админ-панели и UDP-порт NetFlow/IPFIX
+#      (можно задать параметрами).
 #   3. Запускает docker compose up -d --build и ждёт готовности админ-панели.
 #
 # Повторный запуск безопасен: существующий .env не перезаписывается, пароли не
@@ -17,7 +18,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 ADMIN_PORT_ARG=""
-GRAFANA_PORT_ARG=""
+FLOW_PORT_ARG=""
 NON_INTERACTIVE=0
 NO_START=0
 INSTALL_DOCKER=0
@@ -52,8 +53,8 @@ usage() {
   ./install.sh [параметры]
 
 Параметры:
-  --admin-port PORT       порт админ-панели на хосте (по умолчанию 8081)
-  --grafana-port PORT     порт Grafana на хосте (по умолчанию 3000)
+  --admin-port PORT       TCP-порт веб-панели на хосте (по умолчанию 8081)
+  --flow-port PORT        UDP-порт приёма NetFlow/IPFIX на хосте (по умолчанию 2055)
   --non-interactive       не задавать вопросы, использовать значения по умолчанию
   --no-start              только подготовить .env, не запускать Docker
   --install-docker        установить Docker Engine и Compose, если их нет
@@ -81,13 +82,13 @@ while [[ $# -gt 0 ]]; do
       ADMIN_PORT_ARG="${1#*=}"
       shift
       ;;
-    --grafana-port)
-      [[ $# -ge 2 ]] || die "для --grafana-port нужно указать номер порта"
-      GRAFANA_PORT_ARG="$2"
+    --flow-port)
+      [[ $# -ge 2 ]] || die "для --flow-port нужно указать номер порта"
+      FLOW_PORT_ARG="$2"
       shift 2
       ;;
-    --grafana-port=*)
-      GRAFANA_PORT_ARG="${1#*=}"
+    --flow-port=*)
+      FLOW_PORT_ARG="${1#*=}"
       shift
       ;;
     --non-interactive)
@@ -188,28 +189,45 @@ validate_port() {
 # Возвращает 0, если порт занят, 1 — если свободен. Отсутствие ss или ошибка
 # проверки — это ошибка установки, а не «порт свободен».
 port_is_in_use() {
-  local port="$1" output
+  local port="$1" protocol="${2:-tcp}" output flag="-ltnH"
+  if [[ "$protocol" == "udp" ]]; then
+    flag="-lunH"
+  fi
   command -v ss >/dev/null 2>&1 || die "не найдена утилита ss (пакет iproute2) — она нужна для проверки занятости портов. Установите iproute2 (apt-get install -y iproute2) и повторите запуск"
-  if ! output="$(ss -ltnH "sport = :${port}" 2>/dev/null)"; then
+  if ! output="$(ss "$flag" "sport = :${port}" 2>/dev/null)"; then
     die "не удалось проверить занятость порта ${port} с помощью ss"
   fi
   [[ -n "$output" ]]
 }
 
+port_matches_any() {
+  local port="$1"
+  shift
+  local other
+  for other in "$@"; do
+    if [[ -n "$other" && "$port" -eq "$other" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Выбирает порт: параметр → интерактивный вопрос → значение по умолчанию.
 # В stdout печатается только итоговый номер порта, все сообщения — в stderr.
+# Аргументы: label default provided protocol [other_port ...]
 resolve_port() {
-  local label="$1" default="$2" provided="$3" other="${4:-}"
+  local label="$1" default="$2" provided="$3" protocol="$4"
+  shift 4
   local port=""
 
   if [[ -n "$provided" ]]; then
     validate_port "$provided" || die "некорректный порт для «${label}»: ${provided}. Нужно целое число от 1 до 65535"
     port=$((10#$provided))
-    if [[ -n "$other" && "$port" -eq "$other" ]]; then
-      die "порты админ-панели и Grafana должны различаться"
+    if port_matches_any "$port" "$@"; then
+      die "порты сервисов должны различаться (${port} уже выбран для другого сервиса)"
     fi
-    if port_is_in_use "$port"; then
-      die "порт ${port} для «${label}» уже занят. Укажите другой через параметр --admin-port/--grafana-port или измените .env"
+    if port_is_in_use "$port" "$protocol"; then
+      die "порт ${port} для «${label}» уже занят. Укажите другой через параметр или измените .env"
     fi
     printf '%s\n' "$port"
     return 0
@@ -217,11 +235,11 @@ resolve_port() {
 
   if [[ "$NON_INTERACTIVE" -eq 1 || ! -t 0 ]]; then
     port=$((10#$default))
-    if [[ -n "$other" && "$port" -eq "$other" ]]; then
-      die "порты админ-панели и Grafana должны различаться"
+    if port_matches_any "$port" "$@"; then
+      die "порты сервисов должны различаться (${port} уже выбран для другого сервиса)"
     fi
-    if port_is_in_use "$port"; then
-      die "порт ${port} для «${label}» уже занят. Укажите другой через параметр --admin-port/--grafana-port или измените .env"
+    if port_is_in_use "$port" "$protocol"; then
+      die "порт ${port} для «${label}» уже занят. Укажите другой через параметр или измените .env"
     fi
     printf '%s\n' "$port"
     return 0
@@ -238,11 +256,11 @@ resolve_port() {
       continue
     fi
     normalized=$((10#$input))
-    if [[ -n "$other" && "$normalized" -eq "$other" ]]; then
+    if port_matches_any "$normalized" "$@"; then
       info "Этот порт уже выбран для другого сервиса. Укажите другой."
       continue
     fi
-    if port_is_in_use "$normalized"; then
+    if port_is_in_use "$normalized" "$protocol"; then
       info "Порт ${normalized} уже занят. Укажите другой."
       continue
     fi
@@ -267,7 +285,7 @@ prepare_existing_env() {
   assert_env_file_safe
   info "Файл .env уже существует — использую сохранённые в нём пароли, ключи и порты."
 
-  if grep -Eq '^(POSTGRES_PASSWORD|GRAFANA_DB_PASSWORD|GRAFANA_ADMIN_PASSWORD|ADMIN_PASSWORD|ADMIN_SESSION_SECRET|SECRETS_KEY)=replace-with-' .env; then
+  if grep -Eq '^(POSTGRES_PASSWORD|ADMIN_PASSWORD|ADMIN_SESSION_SECRET|SECRETS_KEY)=replace-with-' .env; then
     die "в .env остались значения-заглушки (replace-with-...). Для чистой установки удалите .env и запустите скрипт снова. Если база уже создана с этими паролями, сначала смените пароли в БД или пересоздайте volume"
   fi
 
@@ -280,7 +298,26 @@ prepare_existing_env() {
 
   local changed=0
   local added=()
-  local key value
+  local key value line
+
+  # Удаляем переменные удалённого компонента Grafana из старого .env.
+  local had_grafana=0
+  local filtered
+  filtered="$(mktemp "${SCRIPT_DIR}/.env.filter.XXXXXX")" || die "не удалось создать временный файл для .env"
+  TEMP_PATHS+=("$filtered")
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == GRAFANA_* ]]; then
+      had_grafana=1
+      continue
+    fi
+    printf '%s\n' "$line"
+  done <"$tmp" >"$filtered"
+  chmod 600 "$filtered"
+  mv -f -- "$filtered" "$tmp"
+  if [[ "$had_grafana" -eq 1 ]]; then
+    added+=("удалены устаревшие переменные GRAFANA_*")
+    changed=1
+  fi
 
   set_default_if_missing() {
     local name="$1" fallback="$2"
@@ -293,15 +330,19 @@ prepare_existing_env() {
 
   set_default_if_missing POSTGRES_DB trafik
   set_default_if_missing POSTGRES_USER trafik
-  set_default_if_missing GRAFANA_ADMIN_USER admin
   set_default_if_missing ADMIN_USERNAME admin
   set_default_if_missing ADMIN_COOKIE_SECURE false
   set_default_if_missing RAW_RETENTION_DAYS 30
   set_default_if_missing HOURLY_RETENTION_DAYS 730
+  set_default_if_missing FLOW_RETENTION_DAYS 30
   set_default_if_missing COMPRESSION_AFTER_DAYS 7
   set_default_if_missing HEALTHCHECK_MAX_AGE_SECONDS 300
+  set_default_if_missing FLOW_FLUSH_INTERVAL_SECONDS 5
+  set_default_if_missing FLOW_AGGREGATION_SECONDS 10
+  set_default_if_missing FLOW_MAX_EXPORTERS 2048
+  set_default_if_missing FLOW_EXPORTER_RETENTION_DAYS 30
 
-  for key in POSTGRES_PASSWORD GRAFANA_DB_PASSWORD GRAFANA_ADMIN_PASSWORD ADMIN_PASSWORD; do
+  for key in POSTGRES_PASSWORD ADMIN_PASSWORD; do
     if [[ -z "$(get_env_value "$tmp" "$key")" ]]; then
       value="$(generate_secret 24)" || exit 1
       set_env_value "$tmp" "$key" "$value"
@@ -318,10 +359,10 @@ prepare_existing_env() {
     fi
   done
 
-  local admin_port grafana_port
+  local admin_port flow_port
   admin_port="$(get_env_value "$tmp" ADMIN_PORT)"
   if [[ -z "$admin_port" ]]; then
-    admin_port="$(resolve_port "Порт админ-панели" 8081 "$ADMIN_PORT_ARG" "")" || exit 1
+    admin_port="$(resolve_port "Порт веб-панели" 8081 "$ADMIN_PORT_ARG" tcp)" || exit 1
     set_env_value "$tmp" ADMIN_PORT "$admin_port"
     added+=("ADMIN_PORT=${admin_port}")
     changed=1
@@ -331,19 +372,19 @@ prepare_existing_env() {
     admin_port=$((10#$admin_port))
   fi
 
-  grafana_port="$(get_env_value "$tmp" GRAFANA_PORT)"
-  if [[ -z "$grafana_port" ]]; then
-    grafana_port="$(resolve_port "Порт Grafana" 3000 "$GRAFANA_PORT_ARG" "$admin_port")" || exit 1
-    set_env_value "$tmp" GRAFANA_PORT "$grafana_port"
-    added+=("GRAFANA_PORT=${grafana_port}")
+  flow_port="$(get_env_value "$tmp" FLOW_PORT)"
+  if [[ -z "$flow_port" ]]; then
+    flow_port="$(resolve_port "Порт NetFlow/IPFIX (UDP)" 2055 "$FLOW_PORT_ARG" udp "$admin_port")" || exit 1
+    set_env_value "$tmp" FLOW_PORT "$flow_port"
+    added+=("FLOW_PORT=${flow_port}")
     changed=1
-  elif ! validate_port "$grafana_port"; then
-    die "некорректный GRAFANA_PORT=${grafana_port} в .env (нужно 1..65535)"
+  elif ! validate_port "$flow_port"; then
+    die "некорректный FLOW_PORT=${flow_port} в .env (нужно 1..65535)"
   else
-    grafana_port=$((10#$grafana_port))
-  fi
-  if [[ "$grafana_port" -eq "$admin_port" ]]; then
-    die "ADMIN_PORT и GRAFANA_PORT должны различаться (сейчас оба ${admin_port})"
+    flow_port=$((10#$flow_port))
+    if [[ "$flow_port" -eq "$admin_port" ]]; then
+      die "ADMIN_PORT и FLOW_PORT должны различаться (сейчас оба ${flow_port})"
+    fi
   fi
 
   # Атомарная замена только после всех проверок; права и владелец
@@ -360,7 +401,7 @@ prepare_existing_env() {
   fi
 
   ADMIN_PORT="$admin_port"
-  GRAFANA_PORT="$grafana_port"
+  FLOW_PORT="$flow_port"
 }
 
 # --- Новый .env ---
@@ -369,15 +410,13 @@ create_new_env() {
   command -v openssl >/dev/null 2>&1 || die "не найден openssl. Установите его (например, apt-get install -y openssl) и повторите запуск"
 
   info "Файл .env не найден — создаю и генерирую пароли и ключи..."
-  ADMIN_PORT="$(resolve_port "Порт админ-панели" 8081 "$ADMIN_PORT_ARG" "")" || exit 1
-  GRAFANA_PORT="$(resolve_port "Порт Grafana" 3000 "$GRAFANA_PORT_ARG" "$ADMIN_PORT")" || exit 1
+  ADMIN_PORT="$(resolve_port "Порт веб-панели" 8081 "$ADMIN_PORT_ARG" tcp)" || exit 1
+  FLOW_PORT="$(resolve_port "Порт NetFlow/IPFIX (UDP)" 2055 "$FLOW_PORT_ARG" udp "$ADMIN_PORT")" || exit 1
 
   # Сначала генерируем все секреты с проверкой каждого вызова openssl.
-  local postgres_password grafana_db_password grafana_admin_password admin_password
+  local postgres_password admin_password
   local admin_session_secret secrets_key
   postgres_password="$(generate_secret 24)" || exit 1
-  grafana_db_password="$(generate_secret 24)" || exit 1
-  grafana_admin_password="$(generate_secret 24)" || exit 1
   admin_password="$(generate_secret 24)" || exit 1
   admin_session_secret="$(generate_secret 32)" || exit 1
   secrets_key="$(generate_secret 32)" || exit 1
@@ -391,16 +430,13 @@ create_new_env() {
   set_env_value "$tmp" POSTGRES_DB trafik
   set_env_value "$tmp" POSTGRES_USER trafik
   set_env_value "$tmp" POSTGRES_PASSWORD "$postgres_password"
-  set_env_value "$tmp" GRAFANA_DB_PASSWORD "$grafana_db_password"
-  set_env_value "$tmp" GRAFANA_ADMIN_USER admin
-  set_env_value "$tmp" GRAFANA_ADMIN_PASSWORD "$grafana_admin_password"
-  set_env_value "$tmp" GRAFANA_PORT "$GRAFANA_PORT"
   set_env_value "$tmp" ADMIN_USERNAME admin
   set_env_value "$tmp" ADMIN_PASSWORD "$admin_password"
   set_env_value "$tmp" ADMIN_PORT "$ADMIN_PORT"
   set_env_value "$tmp" ADMIN_SESSION_SECRET "$admin_session_secret"
   set_env_value "$tmp" ADMIN_COOKIE_SECURE false
   set_env_value "$tmp" SECRETS_KEY "$secrets_key"
+  set_env_value "$tmp" FLOW_PORT "$FLOW_PORT"
 
   finalize_env_permissions "$tmp"
   mv -f -- "$tmp" .env
@@ -461,15 +497,26 @@ select_docker() {
 run_compose() {
   (
     unset POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD \
-      GRAFANA_DB_PASSWORD GRAFANA_ADMIN_USER GRAFANA_ADMIN_PASSWORD GRAFANA_PORT \
       ADMIN_USERNAME ADMIN_PASSWORD ADMIN_PORT ADMIN_SESSION_SECRET \
       ADMIN_COOKIE_SECURE SECRETS_KEY \
-      RAW_RETENTION_DAYS HOURLY_RETENTION_DAYS COMPRESSION_AFTER_DAYS \
-      HEALTHCHECK_MAX_AGE_SECONDS LOG_LEVEL \
+      FLOW_PORT FLOW_FLUSH_INTERVAL_SECONDS FLOW_AGGREGATION_SECONDS \
+      FLOW_QUEUE_SIZE FLOW_MAX_PENDING_RECORDS FLOW_TEMPLATE_TTL_SECONDS \
+      FLOW_MAX_EXPORTERS FLOW_EXPORTER_RETENTION_DAYS \
+      RAW_RETENTION_DAYS HOURLY_RETENTION_DAYS FLOW_RETENTION_DAYS \
+      COMPRESSION_AFTER_DAYS HEALTHCHECK_MAX_AGE_SECONDS LOG_LEVEL \
       COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PROJECT_NAME COMPOSE_PROFILES \
       COMPOSE_PATH_SEPARATOR
     exec "${DOCKER_CMD[@]}" compose "$@"
   )
+}
+
+cleanup_legacy_grafana_volume() {
+  # Старый volume Grafana больше не используется; удаляем его, если он есть.
+  if "${DOCKER_CMD[@]}" volume inspect trafik-flow_grafana_data >/dev/null 2>&1; then
+    if "${DOCKER_CMD[@]}" volume rm trafik-flow_grafana_data >/dev/null 2>&1; then
+      info "Удалён устаревший volume Grafana trafik-flow_grafana_data."
+    fi
+  fi
 }
 
 wait_for_admin() {
@@ -493,23 +540,21 @@ wait_for_admin() {
 }
 
 print_access_info() {
-  local admin_user grafana_user
+  local admin_user
   admin_user="$(get_env_value .env ADMIN_USERNAME admin)"
-  grafana_user="$(get_env_value .env GRAFANA_ADMIN_USER admin)"
   cat <<EOF
 
 Trafik Flow настроен.
 
-  Админ-панель: http://<IP-сервера>:${ADMIN_PORT}
+  Веб-панель:   http://<IP-сервера>:${ADMIN_PORT}
     логин: ${admin_user}
     пароль: посмотрите в .env командой  grep '^ADMIN_PASSWORD=' .env
 
-  Grafana:      http://<IP-сервера>:${GRAFANA_PORT}
-    логин: ${grafana_user}
-    пароль: посмотрите в .env командой  grep '^GRAFANA_ADMIN_PASSWORD=' .env
+  NetFlow/IPFIX: udp://<IP-сервера>:${FLOW_PORT}
+    укажите этот адрес как target Traffic Flow / NetFlow на роутере
 
   Пароли и ключи хранятся только в .env (права 600) и не выводятся на экран.
-  Откройте админ-панель, войдите и добавьте первое устройство.
+  Откройте веб-панель, войдите и добавьте первое устройство.
 EOF
 }
 
@@ -518,8 +563,8 @@ EOF
 assert_env_file_safe
 
 if [[ -f .env ]]; then
-  if [[ -n "$ADMIN_PORT_ARG" || -n "$GRAFANA_PORT_ARG" ]]; then
-    info "Параметры --admin-port/--grafana-port не меняют существующий .env: они применяются только к отсутствующим портам и при создании нового .env."
+  if [[ -n "$ADMIN_PORT_ARG" || -n "$FLOW_PORT_ARG" ]]; then
+    info "Параметры --admin-port/--flow-port не меняют существующий .env: они применяются только к отсутствующим портам и при создании нового .env."
   fi
   prepare_existing_env
 else
@@ -535,9 +580,10 @@ fi
 select_docker
 
 info "Сборка образов и запуск сервисов..."
-if ! run_compose up -d --build; then
+if ! run_compose up -d --build --remove-orphans; then
   die "не удалось запустить сервисы. Проверьте вывод выше и логи: ${DOCKER_CMD[*]} compose logs"
 fi
+cleanup_legacy_grafana_volume
 
 if ! wait_for_admin "$ADMIN_PORT"; then
   run_compose ps >&2 || true

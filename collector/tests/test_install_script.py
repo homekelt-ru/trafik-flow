@@ -16,8 +16,6 @@ pytestmark = pytest.mark.skipif(
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 REQUIRED_SECRETS = (
     "POSTGRES_PASSWORD",
-    "GRAFANA_DB_PASSWORD",
-    "GRAFANA_ADMIN_PASSWORD",
     "ADMIN_PASSWORD",
     "ADMIN_SESSION_SECRET",
     "SECRETS_KEY",
@@ -108,8 +106,8 @@ def test_install_script_generates_env_without_printing_secrets(install_dir: Path
         "--non-interactive",
         "--admin-port",
         "18081",
-        "--grafana-port",
-        "13000",
+        "--flow-port",
+        "20551",
     )
     assert result.returncode == 0, result.stderr
     env_path = install_dir / ".env"
@@ -119,9 +117,8 @@ def test_install_script_generates_env_without_printing_secrets(install_dir: Path
 
     values = read_env(env_path)
     assert values["ADMIN_PORT"] == "18081"
-    assert values["GRAFANA_PORT"] == "13000"
+    assert values["FLOW_PORT"] == "20551"
     assert values["ADMIN_USERNAME"] == "admin"
-    assert values["GRAFANA_ADMIN_USER"] == "admin"
     assert "replace-with-" not in env_path.read_text(encoding="utf-8")
 
     secrets_values: set[str] = set()
@@ -134,8 +131,9 @@ def test_install_script_generates_env_without_printing_secrets(install_dir: Path
         secrets_values.add(value)
     assert len(secrets_values) == len(REQUIRED_SECRETS)
 
-    assert "18081" in result.stdout and "13000" in result.stdout
+    assert "18081" in result.stdout and "20551" in result.stdout
     assert "ADMIN_PASSWORD" in result.stdout
+    assert "NetFlow/IPFIX" in result.stdout
 
 
 def test_install_script_rerun_keeps_existing_passwords_and_ports(install_dir: Path) -> None:
@@ -145,8 +143,8 @@ def test_install_script_rerun_keeps_existing_passwords_and_ports(install_dir: Pa
         "--non-interactive",
         "--admin-port",
         "18083",
-        "--grafana-port",
-        "13003",
+        "--flow-port",
+        "20553",
     )
     assert first.returncode == 0, first.stderr
     env_path = install_dir / ".env"
@@ -158,8 +156,8 @@ def test_install_script_rerun_keeps_existing_passwords_and_ports(install_dir: Pa
         "--non-interactive",
         "--admin-port",
         "19999",
-        "--grafana-port",
-        "19998",
+        "--flow-port",
+        "20998",
     )
     assert second.returncode == 0, second.stderr
     assert env_path.read_bytes() == before
@@ -182,10 +180,7 @@ def test_install_script_upgrades_old_env_adding_only_missing_values(install_dir:
         "POSTGRES_DB=trafik\n"
         "POSTGRES_USER=trafik\n"
         "POSTGRES_PASSWORD=old-db-password\n"
-        "GRAFANA_DB_PASSWORD=old-grafana-ro-password\n"
-        "GRAFANA_ADMIN_USER=admin\n"
-        "GRAFANA_ADMIN_PASSWORD=old-grafana-admin-password\n"
-        "GRAFANA_PORT=13004\n"
+        "LEGACY_CUSTOM_SETTING=keep-me\n"
         "RAW_RETENTION_DAYS=30\n",
         encoding="utf-8",
     )
@@ -195,10 +190,13 @@ def test_install_script_upgrades_old_env_adding_only_missing_values(install_dir:
 
     values = read_env(old_env)
     assert values["POSTGRES_PASSWORD"] == "old-db-password"
-    assert values["GRAFANA_ADMIN_PASSWORD"] == "old-grafana-admin-password"
-    assert values["GRAFANA_PORT"] == "13004"
+    assert values["LEGACY_CUSTOM_SETTING"] == "keep-me"
     assert values["RAW_RETENTION_DAYS"] == "30"
     assert values["ADMIN_PORT"] == "8081"
+    assert values["FLOW_PORT"] == "2055"
+    assert values["FLOW_RETENTION_DAYS"] == "30"
+    assert values["FLOW_FLUSH_INTERVAL_SECONDS"] == "5"
+    assert values["FLOW_AGGREGATION_SECONDS"] == "10"
     assert values["ADMIN_USERNAME"] == "admin"
     assert values["ADMIN_COOKIE_SECURE"] == "false"
     for key in ("ADMIN_PASSWORD", "ADMIN_SESSION_SECRET", "SECRETS_KEY"):
@@ -209,15 +207,45 @@ def test_install_script_upgrades_old_env_adding_only_missing_values(install_dir:
     assert temp_env_files(install_dir) == []
 
 
-def test_install_script_upgrade_adds_missing_grafana_port(install_dir: Path) -> None:
+def test_install_script_upgrade_removes_legacy_ui_settings(install_dir: Path) -> None:
     old_env = install_dir / ".env"
     old_env.write_text(
         "POSTGRES_DB=trafik\n"
         "POSTGRES_USER=trafik\n"
         "POSTGRES_PASSWORD=old-db-password\n"
-        "GRAFANA_DB_PASSWORD=old-grafana-ro-password\n"
-        "GRAFANA_ADMIN_USER=admin\n"
-        "GRAFANA_ADMIN_PASSWORD=old-grafana-admin-password\n"
+        "GRAFANA_DB_PASSWORD=old-ro-password\n"
+        "GRAFANA_ADMIN_PASSWORD=old-admin-password\n"
+        "GRAFANA_PORT=13004\n"
+        "ADMIN_PORT=18096\n"
+        "FLOW_PORT=20596\n"
+        "ADMIN_USERNAME=admin\n"
+        "ADMIN_PASSWORD=old-admin-password\n"
+        "ADMIN_SESSION_SECRET=" + "a" * 64 + "\n"
+        "SECRETS_KEY=" + "b" * 64 + "\n",
+        encoding="utf-8",
+    )
+    result = run_install(install_dir, "--no-start", "--non-interactive")
+    assert result.returncode == 0, result.stderr
+    values = read_env(old_env)
+    assert "GRAFANA_DB_PASSWORD" not in values
+    assert "GRAFANA_ADMIN_PASSWORD" not in values
+    assert "GRAFANA_PORT" not in values
+    assert values["ADMIN_PORT"] == "18096"
+    assert values["FLOW_PORT"] == "20596"
+    assert values["SECRETS_KEY"] == "b" * 64
+    assert "GRAFANA_" not in old_env.read_text(encoding="utf-8")
+
+
+def test_install_script_upgrade_adds_missing_flow_port(install_dir: Path) -> None:
+    old_env = install_dir / ".env"
+    old_env.write_text(
+        "POSTGRES_DB=trafik\n"
+        "POSTGRES_USER=trafik\n"
+        "POSTGRES_PASSWORD=old-db-password\n"
+        "ADMIN_USERNAME=admin\n"
+        "ADMIN_PASSWORD=old-admin-password\n"
+        "ADMIN_SESSION_SECRET=" + "a" * 64 + "\n"
+        "SECRETS_KEY=" + "b" * 64 + "\n"
         "ADMIN_PORT=18095\n",
         encoding="utf-8",
     )
@@ -225,8 +253,8 @@ def test_install_script_upgrade_adds_missing_grafana_port(install_dir: Path) -> 
     assert result.returncode == 0, result.stderr
     values = read_env(old_env)
     assert values["ADMIN_PORT"] == "18095"
-    assert values["GRAFANA_PORT"] == "3000"
-    assert values["GRAFANA_PORT"] in (install_dir / ".env").read_text(encoding="utf-8")
+    assert values["FLOW_PORT"] == "2055"
+    assert values["FLOW_PORT"] in (install_dir / ".env").read_text(encoding="utf-8")
 
 
 def test_install_script_does_not_modify_original_env_on_port_check_failure(
@@ -237,10 +265,11 @@ def test_install_script_does_not_modify_original_env_on_port_check_failure(
         "POSTGRES_DB=trafik\n"
         "POSTGRES_USER=trafik\n"
         "POSTGRES_PASSWORD=old-db-password\n"
-        "GRAFANA_DB_PASSWORD=old-grafana-ro-password\n"
-        "GRAFANA_ADMIN_USER=admin\n"
-        "GRAFANA_ADMIN_PASSWORD=old-grafana-admin-password\n"
-        "GRAFANA_PORT=13006\n"
+        "ADMIN_USERNAME=admin\n"
+        "ADMIN_PASSWORD=old-admin-password\n"
+        "ADMIN_SESSION_SECRET=" + "a" * 64 + "\n"
+        "SECRETS_KEY=" + "b" * 64 + "\n"
+        "FLOW_PORT=13006\n"
     )
     old_env.write_text(original, encoding="utf-8")
     old_env.chmod(0o644)
@@ -260,8 +289,8 @@ def test_install_script_does_not_modify_original_env_on_port_check_failure(
     assert stat.S_IMODE(old_env.stat().st_mode) == 0o600
     values = read_env(old_env)
     assert values["POSTGRES_PASSWORD"] == "old-db-password"
-    assert len(values["ADMIN_PASSWORD"]) == 48
-    assert len(values["SECRETS_KEY"]) == 64
+    assert values["ADMIN_PORT"] == "8081"
+    assert values["FLOW_PORT"] == "13006"
 
 
 def test_install_script_rejects_symlink_and_directory_env(tmp_path: Path, install_dir: Path) -> None:
@@ -301,8 +330,8 @@ def test_install_script_does_not_pass_secrets_as_command_arguments(install_dir: 
         "--non-interactive",
         "--admin-port",
         "18084",
-        "--grafana-port",
-        "13002",
+        "--flow-port",
+        "20552",
         env={"FAKE_ARG_LOG": str(arg_log)},
     )
     assert result.returncode == 0, result.stderr
@@ -322,8 +351,8 @@ def test_install_script_fails_if_openssl_fails_or_returns_bad_value(install_dir:
         "--non-interactive",
         "--admin-port",
         "18091",
-        "--grafana-port",
-        "13009",
+        "--flow-port",
+        "20559",
     )
     assert failed.returncode != 0
     assert "openssl" in failed.stderr
@@ -339,8 +368,8 @@ def test_install_script_fails_if_openssl_fails_or_returns_bad_value(install_dir:
         "--non-interactive",
         "--admin-port",
         "18091",
-        "--grafana-port",
-        "13009",
+        "--flow-port",
+        "20559",
     )
     assert bad_value.returncode != 0
     assert "неожиданного формата" in bad_value.stderr
@@ -350,22 +379,40 @@ def test_install_script_fails_if_openssl_fails_or_returns_bad_value(install_dir:
 
 def test_install_script_rejects_same_invalid_and_busy_ports(install_dir: Path) -> None:
     same = run_install(
-        install_dir, "--no-start", "--non-interactive", "--admin-port", "18085", "--grafana-port", "18085"
+        install_dir,
+        "--no-start",
+        "--non-interactive",
+        "--admin-port",
+        "18085",
+        "--flow-port",
+        "18085",
     )
     assert same.returncode != 0
     assert "должны различаться" in same.stderr
     assert not (install_dir / ".env").exists()
 
     invalid = run_install(
-        install_dir, "--no-start", "--non-interactive", "--admin-port", "abc", "--grafana-port", "13005"
+        install_dir,
+        "--no-start",
+        "--non-interactive",
+        "--admin-port",
+        "abc",
+        "--flow-port",
+        "20555",
     )
     assert invalid.returncode != 0
     assert "некорректный порт" in invalid.stderr
     assert not (install_dir / ".env").exists()
 
-    fake_ss_busy_for(install_dir, "18088")
+    fake_ss_busy_for(install_dir, "20558")
     busy = run_install(
-        install_dir, "--no-start", "--non-interactive", "--admin-port", "18088", "--grafana-port", "13005"
+        install_dir,
+        "--no-start",
+        "--non-interactive",
+        "--admin-port",
+        "18088",
+        "--flow-port",
+        "20558",
     )
     assert busy.returncode != 0
     assert "уже занят" in busy.stderr
@@ -380,12 +427,45 @@ def test_install_script_reports_broken_port_check(install_dir: Path) -> None:
         "--non-interactive",
         "--admin-port",
         "18086",
-        "--grafana-port",
-        "13007",
+        "--flow-port",
+        "20557",
     )
     assert result.returncode != 0
     assert "не удалось проверить занятость порта" in result.stderr
     assert not (install_dir / ".env").exists()
+
+
+def test_install_script_removes_orphans_and_legacy_volume(install_dir: Path) -> None:
+    args_log = install_dir.parent / "docker-args.log"
+    write_executable(
+        fake_bin_dir(install_dir) / "docker",
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >> "$FAKE_DOCKER_ARGS_LOG"\n'
+        'if [ "$1" = "info" ]; then exit 0; fi\n'
+        'if [ "$1" = "compose" ]; then\n'
+        '  case "$2" in\n'
+        "    version) exit 0 ;;\n"
+        "    up) exit 0 ;;\n"
+        "    ps) exit 0 ;;\n"
+        "  esac\n"
+        "fi\n"
+        "exit 0\n",
+    )
+    write_executable(fake_bin_dir(install_dir) / "curl", "#!/bin/sh\nexit 0\n")
+    result = run_install(
+        install_dir,
+        "--non-interactive",
+        "--admin-port",
+        "18093",
+        "--flow-port",
+        "20593",
+        env={"FAKE_DOCKER_ARGS_LOG": str(args_log)},
+    )
+    assert result.returncode == 0, result.stderr
+    lines = args_log.read_text(encoding="utf-8").splitlines()
+    assert "compose up -d --build --remove-orphans" in lines
+    assert "volume inspect trafik-flow_grafana_data" in lines
+    assert "volume rm trafik-flow_grafana_data" in lines
 
 
 def test_install_script_clears_conflicting_environment_before_compose(install_dir: Path) -> None:
@@ -408,10 +488,12 @@ def test_install_script_clears_conflicting_environment_before_compose(install_di
     conflicting = {
         "ADMIN_PASSWORD": "from-shell-admin",
         "POSTGRES_PASSWORD": "from-shell-db",
-        "GRAFANA_ADMIN_PASSWORD": "from-shell-grafana",
         "SECRETS_KEY": "from-shell-secrets-key",
         "ADMIN_PORT": "19999",
-        "GRAFANA_PORT": "19998",
+        "FLOW_PORT": "20998",
+        "FLOW_FLUSH_INTERVAL_SECONDS": "999",
+        "FLOW_AGGREGATION_SECONDS": "999",
+        "FLOW_RETENTION_DAYS": "999",
         "RAW_RETENTION_DAYS": "999",
         "COMPOSE_FILE": "/tmp/evil-compose.yaml",
         "COMPOSE_PROJECT_NAME": "evil",
@@ -422,8 +504,8 @@ def test_install_script_clears_conflicting_environment_before_compose(install_di
         "--non-interactive",
         "--admin-port",
         "18092",
-        "--grafana-port",
-        "13011",
+        "--flow-port",
+        "20592",
         env=conflicting,
     )
     assert result.returncode == 0, result.stderr
@@ -437,10 +519,12 @@ def test_install_script_clears_conflicting_environment_before_compose(install_di
     for key in (
         "ADMIN_PASSWORD",
         "POSTGRES_PASSWORD",
-        "GRAFANA_ADMIN_PASSWORD",
         "SECRETS_KEY",
         "ADMIN_PORT",
-        "GRAFANA_PORT",
+        "FLOW_PORT",
+        "FLOW_FLUSH_INTERVAL_SECONDS",
+        "FLOW_AGGREGATION_SECONDS",
+        "FLOW_RETENTION_DAYS",
         "RAW_RETENTION_DAYS",
         "COMPOSE_FILE",
         "COMPOSE_PROJECT_NAME",
@@ -448,5 +532,6 @@ def test_install_script_clears_conflicting_environment_before_compose(install_di
         assert key not in logged_keys, f"{key} не должна попадать в окружение docker compose"
     values = read_env(install_dir / ".env")
     assert values["ADMIN_PORT"] == "18092"
+    assert values["FLOW_PORT"] == "20592"
     assert values["ADMIN_PASSWORD"] != "from-shell-admin"
     assert values["ADMIN_PASSWORD"] not in result.stdout + result.stderr

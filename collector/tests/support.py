@@ -16,6 +16,7 @@ from trafik_flow.device_store import (
     VersionConflictError,
     config_to_columns,
 )
+from trafik_flow.flows import FlowExporterDelta, FlowExporterStatus, FlowRecord
 from trafik_flow.models import FetchResult
 
 TEST_SECRETS_KEY = "ab" * 32
@@ -155,6 +156,9 @@ class InMemoryRepository:
         self.failures: list[dict[str, Any]] = []
         self.heartbeats: list[datetime] = []
         self.list_calls = 0
+        self.flow_batches: list[tuple[list[FlowRecord], list[FlowExporterDelta]]] = []
+        self.flow_exporters: dict[tuple[str, int], FlowExporterStatus] = {}
+        self.save_flow_error: Exception | None = None
 
     def _next_time(self) -> datetime:
         self._tick += 1
@@ -339,3 +343,140 @@ class InMemoryRepository:
         self.heartbeats.append(at)
         if self.heartbeat_error is not None:
             raise self.heartbeat_error
+
+    async def save_flow_batch(
+        self,
+        flows: list[FlowRecord],
+        exporters: list[FlowExporterDelta],
+    ) -> None:
+        if self.save_flow_error is not None:
+            raise self.save_flow_error
+        self.flow_batches.append((list(flows), list(exporters)))
+        for item in exporters:
+            key = (item.exporter, item.exporter_id)
+            previous = self.flow_exporters.get(key)
+            if previous is None:
+                self.flow_exporters[key] = FlowExporterStatus(
+                    exporter=item.exporter,
+                    exporter_id=item.exporter_id,
+                    protocol_version=item.protocol_version,
+                    first_seen_at=item.last_seen_at,
+                    last_seen_at=item.last_seen_at,
+                    packets_received=item.packets_received,
+                    flows_received=item.flows_received,
+                    parse_errors=item.parse_errors,
+                    dropped_packets=item.dropped_packets,
+                    dropped_records=item.dropped_records,
+                    last_error=item.last_error,
+                )
+            else:
+                self.flow_exporters[key] = replace(
+                    previous,
+                    protocol_version=item.protocol_version or previous.protocol_version,
+                    last_seen_at=max(previous.last_seen_at, item.last_seen_at),
+                    packets_received=previous.packets_received + item.packets_received,
+                    flows_received=previous.flows_received + item.flows_received,
+                    parse_errors=previous.parse_errors + item.parse_errors,
+                    dropped_packets=previous.dropped_packets + item.dropped_packets,
+                    dropped_records=previous.dropped_records + item.dropped_records,
+                    last_error=item.last_error or previous.last_error,
+                )
+
+    async def list_flow_exporters(self, limit: int = 500) -> list[FlowExporterStatus]:
+        return sorted(
+            self.flow_exporters.values(),
+            key=lambda item: (item.last_seen_at, item.exporter),
+            reverse=True,
+        )[:limit]
+
+    async def prune_flow_exporters(self, older_than: datetime) -> int:
+        stale = [
+            key
+            for key, item in self.flow_exporters.items()
+            if item.last_seen_at < older_than
+        ]
+        for key in stale:
+            self.flow_exporters.pop(key, None)
+        return len(stale)
+
+    async def get_interface_loads(self, limit: int = 200) -> list[dict[str, Any]]:
+        return []
+
+    async def get_interface_load_count(self) -> int:
+        return 0
+
+    async def get_traffic_interfaces(self) -> list[dict[str, Any]]:
+        return []
+
+    async def get_interface_traffic(
+        self,
+        interface_id: int,
+        since: datetime,
+        *,
+        hourly: bool = False,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        return []
+
+    async def get_flow_summary(
+        self, since: datetime, *, until: datetime | None = None
+    ) -> dict[str, int]:
+        return {
+            "bytes": 0,
+            "packets": 0,
+            "flows": 0,
+            "sources": 0,
+            "destinations": 0,
+            "protocols": 0,
+            "exporters": 0,
+        }
+
+    async def get_flow_timeseries(
+        self,
+        since: datetime,
+        bucket_seconds: int,
+        *,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        return []
+
+    async def get_flow_protocols(
+        self, since: datetime, *, until: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        return []
+
+    async def get_top_flow_sources(
+        self,
+        since: datetime,
+        limit: int = 15,
+        *,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        return []
+
+    async def get_top_flow_destinations(
+        self,
+        since: datetime,
+        limit: int = 15,
+        *,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        return []
+
+    async def get_top_flow_conversations(
+        self,
+        since: datetime,
+        limit: int = 50,
+        *,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        return []
+
+    async def get_top_flow_ports(
+        self,
+        since: datetime,
+        limit: int = 20,
+        *,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        return []

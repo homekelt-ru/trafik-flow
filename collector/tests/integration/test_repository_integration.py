@@ -13,6 +13,8 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import socket
+import struct
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,7 @@ from trafik_flow.config import (
     AppConfig,
     DatabaseSettings,
     DeviceConfig,
+    FlowSettings,
     RetentionSettings,
 )
 from trafik_flow.crypto import SecretCipher
@@ -41,6 +44,8 @@ from trafik_flow.device_store import (
     VersionConflictError,
     stored_to_config,
 )
+from trafik_flow.flow_receiver import FlowReceiver
+from trafik_flow.flows import FlowExporterDelta, FlowRecord
 from trafik_flow.models import FetchResult, InterfaceSnapshot, Sample
 from trafik_flow.policies import apply_policies
 from trafik_flow.repository import Repository
@@ -134,7 +139,8 @@ def migrated_database() -> None:
 def clean_tables() -> None:
     with _connect(autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE TABLE devices, collector_heartbeat, app_settings RESTART IDENTITY CASCADE"
+            "TRUNCATE TABLE devices, collector_heartbeat, app_settings, "
+            "flow_records, flow_exporters RESTART IDENTITY CASCADE"
         )
 
 
@@ -588,6 +594,385 @@ async def test_failure_keeps_last_success_and_truncates_error() -> None:
     assert state == (None, failed_at + timedelta(seconds=60), 12)
 
 
+async def test_flow_records_exporters_and_analytics_queries() -> None:
+    repo = _repo()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    flows = [
+        FlowRecord(
+            timestamp=now,
+            exporter="192.0.2.1",
+            exporter_id=42,
+            src_ip="10.0.0.1",
+            dst_ip="10.0.0.2",
+            protocol=6,
+            src_port=12345,
+            dst_port=443,
+            input_if=1,
+            output_if=2,
+            direction=1,
+            bytes=1000,
+            packets=10,
+            flows=2,
+        ),
+        FlowRecord(
+            timestamp=now,
+            exporter="192.0.2.1",
+            exporter_id=42,
+            src_ip="10.0.0.1",
+            dst_ip="10.0.0.2",
+            protocol=6,
+            src_port=12345,
+            dst_port=443,
+            input_if=1,
+            output_if=2,
+            direction=1,
+            bytes=500,
+            packets=5,
+            flows=1,
+        ),
+        FlowRecord(
+            timestamp=now - timedelta(minutes=1),
+            exporter="192.0.2.1",
+            exporter_id=42,
+            src_ip="10.0.0.3",
+            dst_ip="10.0.0.4",
+            protocol=17,
+            src_port=5353,
+            dst_port=53,
+            bytes=300,
+            packets=3,
+            flows=1,
+        ),
+    ]
+    await repo.save_flow_batch(
+        flows,
+        [
+            FlowExporterDelta(
+                exporter="192.0.2.1",
+                exporter_id=42,
+                protocol_version=9,
+                last_seen_at=now,
+                packets_received=2,
+                flows_received=3,
+                parse_errors=1,
+                dropped_packets=1,
+                dropped_records=2,
+                last_error="ошибка разбора",
+            )
+        ],
+    )
+    await repo.save_flow_batch(
+        [],
+        [
+            FlowExporterDelta(
+                exporter="192.0.2.1",
+                exporter_id=42,
+                protocol_version=10,
+                last_seen_at=now + timedelta(seconds=10),
+                packets_received=1,
+                flows_received=1,
+                last_error=None,
+            ),
+            FlowExporterDelta(
+                exporter="192.0.2.99",
+                exporter_id=1,
+                protocol_version=9,
+                last_seen_at=now - timedelta(days=40),
+                packets_received=1,
+                flows_received=1,
+            ),
+        ],
+    )
+    # Будущая метка от экспортёра с неверными часами не должна попадать в аналитику.
+    await repo.save_flow_batch(
+        [
+            FlowRecord(
+                timestamp=now + timedelta(hours=2),
+                exporter="192.0.2.1",
+                exporter_id=42,
+                src_ip="10.9.9.9",
+                dst_ip="10.9.9.10",
+                protocol=6,
+                bytes=99999,
+                packets=999,
+                flows=1,
+            )
+        ],
+        [],
+    )
+
+    with _connect() as conn:
+        assert conn.execute("SELECT count(*) FROM flow_records").fetchone() == (4,)
+        assert conn.execute(
+            "SELECT flow_protocol_name(6), flow_protocol_name(17)"
+        ).fetchone() == ("TCP", "UDP")
+
+    exporters = await repo.list_flow_exporters(limit=10)
+    assert len(exporters) == 2
+    assert exporters[0].exporter == "192.0.2.1"
+    exporter = exporters[0]
+    assert exporter.exporter == "192.0.2.1"
+    assert exporter.exporter_id == 42
+    assert exporter.protocol_version == 10
+    assert exporter.packets_received == 3
+    assert exporter.flows_received == 4
+    assert exporter.parse_errors == 1
+    assert exporter.dropped_packets == 1
+    assert exporter.dropped_records == 2
+    assert exporter.last_error == "ошибка разбора"
+    assert exporter.last_seen_at == now + timedelta(seconds=10)
+
+    since = now - timedelta(minutes=5)
+    summary = await repo.get_flow_summary(since, until=now + timedelta(minutes=1))
+    assert summary == {
+        "bytes": 1800,
+        "packets": 18,
+        "flows": 4,
+        "sources": 2,
+        "destinations": 2,
+        "protocols": 2,
+        "exporters": 1,
+    }
+    protocols = await repo.get_flow_protocols(since)
+    assert protocols[0]["name"] == "TCP"
+    assert protocols[0]["bytes"] == 1500
+    assert protocols[0]["flows"] == 3
+    assert protocols[1]["name"] == "UDP"
+
+    timeseries = await repo.get_flow_timeseries(since, 60)
+    assert sum(point["bytes"] for point in timeseries) == 1800
+    assert {point["protocol"] for point in timeseries} == {6, 17}
+
+    sources = await repo.get_top_flow_sources(since)
+    assert sources[0] == {
+        "ip": "10.0.0.1",
+        "bytes": 1500,
+        "packets": 15,
+        "flows": 3,
+        "destinations": 1,
+    }
+    destinations = await repo.get_top_flow_destinations(since)
+    assert destinations[0]["ip"] == "10.0.0.2"
+    assert destinations[0]["bytes"] == 1500
+    conversations = await repo.get_top_flow_conversations(since)
+    assert conversations[0]["src_ip"] == "10.0.0.1"
+    assert conversations[0]["dst_ip"] == "10.0.0.2"
+    assert conversations[0]["protocol_name"] == "TCP"
+    assert conversations[0]["dst_port"] == 443
+    assert conversations[0]["bytes"] == 1500
+    ports = await repo.get_top_flow_ports(since)
+    assert ports[0]["dst_port"] == 443
+    assert ports[0]["protocol_name"] == "TCP"
+    assert ports[0]["bytes"] == 1500
+    assert len(await repo.list_flow_exporters(limit=1)) == 1
+
+    removed = await repo.prune_flow_exporters(now - timedelta(days=30))
+    assert removed == 1
+    remaining = await repo.list_flow_exporters()
+    assert [item.exporter for item in remaining] == ["192.0.2.1"]
+
+
+async def test_interface_analytics_queries() -> None:
+    repo = _repo()
+    device_id = await repo.create_device(_device("r1"), enabled=True)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    prev_hour = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    await repo.save_poll_success(
+        device_id=device_id,
+        interfaces=[
+            _iface(1, "ether1", alias="uplink"),
+            _iface(2, "ether2", alias="history"),
+        ],
+        samples=[
+            _sample(1, now - timedelta(minutes=1), in_bps=1000.0, out_bps=500.0),
+            _sample(1, now, in_bps=3000.0, out_bps=1500.0, utilization_in_pct=0.3),
+            _sample(2, prev_hour + timedelta(minutes=5), in_bps=1000.0, out_bps=500.0),
+            _sample(2, prev_hour + timedelta(minutes=10), in_bps=3000.0, out_bps=1500.0),
+        ],
+        polled_at=now,
+        duration_ms=1,
+    )
+    interfaces = await repo.get_traffic_interfaces()
+    assert [item["name"] for item in interfaces] == ["ether1", "ether2"]
+    assert interfaces[0]["alias"] == "uplink"
+    ids = {item["name"]: item["id"] for item in interfaces}
+
+    loads = await repo.get_interface_loads()
+    assert len(loads) == 1
+    assert loads[0]["interface_name"] == "ether1"
+    assert loads[0]["in_bps"] == pytest.approx(3000.0)
+    assert loads[0]["util_in_pct"] == pytest.approx(0.3)
+
+    points = await repo.get_interface_traffic(ids["ether1"], now - timedelta(hours=1))
+    assert len(points) == 2
+    assert points[-1]["in_bps"] == pytest.approx(3000.0)
+    assert points[-1]["max_in_bps"] == pytest.approx(3000.0)
+
+    # Для длинных периодов используются часовые агрегаты.
+    with _connect(autocommit=True) as conn:
+        conn.execute("CALL refresh_continuous_aggregate('samples_hourly', NULL, NULL)")
+    hourly = await repo.get_interface_traffic(
+        ids["ether2"], now - timedelta(days=7), hourly=True
+    )
+    assert len(hourly) == 1
+    assert hourly[0]["in_bps"] == pytest.approx(2000.0)
+    assert hourly[0]["max_in_bps"] == pytest.approx(3000.0)
+
+
+async def test_flow_receiver_with_real_repository() -> None:
+    repo = _repo()
+    receiver = FlowReceiver(
+        FlowSettings(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            flush_interval_seconds=0.05,
+            aggregation_seconds=10,
+        ),
+        repo,
+    )
+    stop = asyncio.Event()
+    task = asyncio.create_task(receiver.run(stop))
+    try:
+        for _ in range(100):
+            if receiver.bound_address is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert receiver.bound_address is not None
+        port = receiver.bound_address[1]
+        header = struct.pack("!HHIIIIBBH", 5, 1, 10_000, 1_800_000_000, 0, 1, 0, 0, 0)
+        record = struct.pack(
+            "!4s4s4sHHIIIIHHBBBBHHBBH",
+            bytes([10, 0, 0, 1]),
+            bytes([10, 0, 0, 2]),
+            b"\x00\x00\x00\x00",
+            1,
+            2,
+            5,
+            2500,
+            9_000,
+            9_500,
+            12345,
+            443,
+            0,
+            0x10,
+            6,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setblocking(False)
+        loop = asyncio.get_running_loop()
+        await loop.sock_sendto(sock, header + record, ("127.0.0.1", port))
+        sock.close()
+        for _ in range(100):
+            with _connect() as conn:
+                count = conn.execute("SELECT count(*) FROM flow_records").fetchone()[0]
+            if count:
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        stop.set()
+        await asyncio.wait_for(task, timeout=3)
+
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT host(src_ip), host(dst_ip), protocol, src_port, dst_port, "
+            "bytes, packets, flows FROM flow_records"
+        ).fetchone()
+        exporter = conn.execute(
+            "SELECT host(exporter_ip), protocol_version, packets_received, flows_received "
+            "FROM flow_exporters"
+        ).fetchone()
+    assert row == ("10.0.0.1", "10.0.0.2", 6, 12345, 443, 2500, 5, 1)
+    assert exporter == ("127.0.0.1", 5, 1, 1)
+
+
+def test_admin_dashboard_pages_with_real_data() -> None:
+    repo = _repo()
+    admin = AdminSettings(
+        username="admin",
+        password="admin-pass-123",
+        session_secret="s" * 48,
+        cookie_secure=False,
+    )
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    device_id = asyncio.run(repo.create_device(_device("r1"), enabled=True))
+    asyncio.run(
+        repo.save_poll_success(
+            device_id=device_id,
+            interfaces=[_iface(1, "ether1", alias="uplink")],
+            samples=[_sample(1, now, in_bps=1000.0, out_bps=500.0)],
+            polled_at=now,
+            duration_ms=1,
+        )
+    )
+    asyncio.run(
+        repo.save_flow_batch(
+            [
+                FlowRecord(
+                    timestamp=now,
+                    exporter="192.0.2.1",
+                    exporter_id=42,
+                    src_ip="10.0.0.1",
+                    dst_ip="10.0.0.2",
+                    protocol=6,
+                    src_port=12345,
+                    dst_port=443,
+                    bytes=2048,
+                    packets=10,
+                    flows=1,
+                )
+            ],
+            [
+                FlowExporterDelta(
+                    exporter="192.0.2.1",
+                    exporter_id=42,
+                    protocol_version=9,
+                    last_seen_at=now,
+                    packets_received=1,
+                    flows_received=1,
+                )
+            ],
+        )
+    )
+
+    app = create_app(admin, repo, CIPHER)
+    client = TestClient(app, follow_redirects=False)
+    page = client.get("/login")
+    token = re.search(r'name="csrf_token" value="([^"]+)"', page.text).group(1)  # type: ignore[union-attr]
+    assert client.post(
+        "/login",
+        data={
+            "csrf_token": token,
+            "username": "admin",
+            "password": "admin-pass-123",
+            "next": "/overview",
+        },
+    ).status_code == 303
+
+    overview = client.get("/overview")
+    assert overview.status_code == 200
+    assert "r1" in overview.text
+    assert "ether1" in overview.text
+
+    traffic = client.get("/traffic")
+    assert traffic.status_code == 200
+    assert "ether1" in traffic.text
+    assert "<svg" in traffic.text
+
+    flows = client.get("/flows?period=24h")
+    assert flows.status_code == 200
+    assert "10.0.0.1" in flows.text
+    assert "10.0.0.2" in flows.text
+    assert "TCP" in flows.text
+    assert "192.0.2.1" in flows.text
+    assert "<svg" in flows.text
+
+
 async def test_heartbeat_roundtrip() -> None:
     repo = _repo()
     assert await repo.get_last_heartbeat() is None
@@ -655,7 +1040,10 @@ async def test_hourly_continuous_aggregate_and_retention_policies() -> None:
     assert row[6] == 5
     assert row[7] == 1
 
-    await apply_policies(SETTINGS, RetentionSettings(raw_days=14, hourly_days=365, compression_after_days=3))
+    await apply_policies(
+        SETTINGS,
+        RetentionSettings(raw_days=14, hourly_days=365, compression_after_days=3, flow_days=21),
+    )
     with _connect() as conn:
         jobs = conn.execute(
             "SELECT proc_name, config->>'drop_after', config->>'compress_after' "
@@ -663,9 +1051,9 @@ async def test_hourly_continuous_aggregate_and_retention_policies() -> None:
             "WHERE proc_name IN ('policy_retention', 'policy_compression')"
         ).fetchall()
     retention = sorted(row[1] for row in jobs if row[0] == "policy_retention")
-    compression = [row[2] for row in jobs if row[0] == "policy_compression"]
-    assert retention == ["14 days", "365 days"]
-    assert compression == ["3 days"]
+    compression = sorted(row[2] for row in jobs if row[0] == "policy_compression")
+    assert retention == ["14 days", "21 days", "365 days"]
+    assert compression == ["3 days", "3 days"]
     await apply_policies(SETTINGS, RetentionSettings())
 
 

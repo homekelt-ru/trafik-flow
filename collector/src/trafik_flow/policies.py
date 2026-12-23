@@ -12,12 +12,28 @@ from .logging_config import configure_logging
 
 logger = logging.getLogger(__name__)
 
-_GRANT_READONLY = """
+# Установки прежних версий создавали роль grafana_ro скриптом db/init.
+# После удаления Grafana роль и её гранты больше не нужны.
+_REMOVE_LEGACY_GRAFANA_ROLE = """
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'grafana_ro') THEN
-        GRANT USAGE ON SCHEMA public TO grafana_ro;
-        GRANT SELECT ON ALL TABLES IN SCHEMA public TO grafana_ro;
+        BEGIN
+            EXECUTE format(
+                'REVOKE ALL ON DATABASE %I FROM grafana_ro', current_database()
+            );
+            REASSIGN OWNED BY grafana_ro TO CURRENT_USER;
+            DROP OWNED BY grafana_ro;
+        EXCEPTION
+            WHEN insufficient_privilege THEN
+                RAISE NOTICE 'Недостаточно прав для отзыва грантов grafana_ro';
+        END;
+        BEGIN
+            DROP ROLE grafana_ro;
+        EXCEPTION
+            WHEN dependent_objects_still_exist OR insufficient_privilege THEN
+                RAISE NOTICE 'Роль grafana_ro не удалена: есть зависимости или нет прав';
+        END;
     END IF;
 END
 $$
@@ -50,8 +66,19 @@ async def apply_policies(settings: DatabaseSettings, retention: RetentionSetting
             (retention.compression_after_days,),
         )
 
-        # Grafana подключается ролью grafana_ro, созданной скриптом db/init.
-        await conn.execute(_GRANT_READONLY)
+        # Срок хранения и сжатие записей о потоках NetFlow/IPFIX.
+        await conn.execute("SELECT remove_retention_policy('flow_records', if_exists => TRUE)")
+        await conn.execute(
+            "SELECT add_retention_policy('flow_records', make_interval(days => %s), if_not_exists => TRUE)",
+            (retention.flow_days,),
+        )
+        await conn.execute("SELECT remove_compression_policy('flow_records', if_exists => TRUE)")
+        await conn.execute(
+            "SELECT add_compression_policy('flow_records', make_interval(days => %s), if_not_exists => TRUE)",
+            (retention.compression_after_days,),
+        )
+
+        await conn.execute(_REMOVE_LEGACY_GRAFANA_ROLE)
 
 
 def main() -> int:
@@ -70,9 +97,11 @@ def main() -> int:
         return 1
 
     logger.info(
-        "Политики применены: raw_retention_days=%d hourly_retention_days=%d compression_after_days=%d",
+        "Политики применены: raw_retention_days=%d hourly_retention_days=%d "
+        "flow_retention_days=%d compression_after_days=%d",
         retention.raw_days,
         retention.hourly_days,
+        retention.flow_days,
         retention.compression_after_days,
     )
     return 0

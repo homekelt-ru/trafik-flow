@@ -1,0 +1,131 @@
+{% extends "layout.html" %}
+{% block title %}Обзор — Trafik Flow{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Обзор</h1>
+    <p class="lede">Состояние опроса устройств, текущая загрузка интерфейсов и переход к анализу потоков NetFlow/IPFIX.</p>
+  </div>
+  <div class="page-actions">
+    <a class="btn btn--ghost" href="/traffic">Графики интерфейсов</a>
+    <a class="btn btn--primary" href="/flows">Анализ потоков</a>
+  </div>
+</div>
+
+<section class="stat-grid" aria-label="Сводка">
+  <article class="stat-card">
+    <span class="stat-card__label">Устройств в мониторинге</span>
+    <strong class="stat-card__value">{{ counts.total }}</strong>
+    <span class="stat-card__hint">активных: {{ counts.online }}, ожидают: {{ counts.pending }}</span>
+  </article>
+  <article class="stat-card">
+    <span class="stat-card__label">Устройства с ошибками</span>
+    <strong class="stat-card__value{% if counts.error %} stat-card__value--error{% endif %}">{{ counts.error }}</strong>
+    <span class="stat-card__hint">отключено: {{ counts.disabled }}</span>
+  </article>
+  <article class="stat-card">
+    <span class="stat-card__label">Интерфейсы с данными</span>
+    <strong class="stat-card__value">{{ load_total }}</strong>
+    <span class="stat-card__hint">замеры за последние 15 минут</span>
+  </article>
+  <article class="stat-card">
+    <span class="stat-card__label">Потоки NetFlow/IPFIX</span>
+    <strong class="stat-card__value">→</strong>
+    <span class="stat-card__hint"><a href="/flows">протоколы, источники и назначения</a></span>
+  </article>
+</section>
+
+<section class="panel" aria-labelledby="overview-devices">
+  <div class="panel__head">
+    <div>
+      <h2 id="overview-devices">Устройства</h2>
+      <p>Результат последнего SNMP-опроса. Изменения настроек — в разделе «Устройства».</p>
+    </div>
+    <a class="btn btn--ghost btn--sm" href="/devices">Управление устройствами</a>
+  </div>
+  {% if devices %}
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Устройство</th>
+          <th>Адрес</th>
+          <th>Доступ</th>
+          <th>Состояние</th>
+          <th>Последний успешный опрос</th>
+          <th>Последняя ошибка</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for d in devices %}
+        <tr>
+          <td><strong>{{ d.name }}</strong></td>
+          <td class="mono">{{ d.host }}:{{ d.port }}</td>
+          <td>{{ d.snmp_label }}</td>
+          <td>
+            {% if d.state == 'online' %}
+            <span class="state-pill state-pill--ok"><span class="led led--online" aria-hidden="true"></span>В работе</span>
+            {% elif d.state == 'error' %}
+            <span class="state-pill state-pill--error"><span class="led led--error" aria-hidden="true"></span>Ошибка</span>
+            {% elif d.state == 'pending' %}
+            <span class="state-pill state-pill--pending"><span class="led led--pending" aria-hidden="true"></span>Ожидает опроса</span>
+            {% else %}
+            <span class="state-pill"><span class="led led--disabled" aria-hidden="true"></span>Отключено</span>
+            {% endif %}
+            {% if d.config_error %}<div class="field-error">{{ d.config_error }}</div>{% endif %}
+          </td>
+          <td>{{ d.status.last_success_at|datetime_utc }}</td>
+          <td class="cell-error">{{ d.config_error or d.status.last_error or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="panel__empty">Устройств пока нет. <a href="/devices/new">Добавьте первое устройство</a> или настройте приём потоков NetFlow/IPFIX на роутере.</p>
+  {% endif %}
+</section>
+
+<section class="panel" aria-labelledby="overview-loads">
+  <div class="panel__head">
+    <div>
+      <h2 id="overview-loads">Текущая загрузка интерфейсов</h2>
+      <p>Последний замер каждого интерфейса за 15 минут. Нажмите на интерфейс, чтобы открыть историю трафика.{% if load_total > loads|length %} Показаны первые {{ loads|length }} из {{ load_total }} по загрузке.{% endif %}</p>
+    </div>
+  </div>
+  {% if loads %}
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Устройство</th>
+          <th>Интерфейс</th>
+          <th>Описание</th>
+          <th>Входящий</th>
+          <th>Исходящий</th>
+          <th>Вход, %</th>
+          <th>Выход, %</th>
+          <th>Время (UTC)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for l in loads %}
+        <tr>
+          <td>{{ l.device_name }}</td>
+          <td><a href="/traffic?interface_id={{ l.interface_id }}"><strong>{{ l.interface_name }}</strong></a></td>
+          <td>{{ l.alias or '—' }}</td>
+          <td class="mono">{{ l.in_bps|format_bits }}</td>
+          <td class="mono">{{ l.out_bps|format_bits }}</td>
+          <td class="mono">{{ l.util_in_pct|format_percent }}</td>
+          <td class="mono">{{ l.util_out_pct|format_percent }}</td>
+          <td class="mono">{{ l.time|datetime_utc }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="panel__empty">Свежих замеров интерфейсов пока нет. После добавления устройства нужно дождаться двух циклов опроса (по умолчанию около двух минут).</p>
+  {% endif %}
+</section>
+{% endblock %}

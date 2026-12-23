@@ -32,10 +32,12 @@ from ..device_store import (
     VersionConflictError,
     stored_to_config,
 )
+from ..charts import format_bits, format_bytes, format_number, format_percent
 from ..logging_config import configure_logging
 from ..models import FetchResult
 from ..repository import Repository
 from ..snmp import PysnmpBackend
+from .dashboard import build_flow_context, build_traffic_context
 from .forms import (
     SECURITY_LEVELS,
     edit_form_values,
@@ -154,6 +156,10 @@ def create_app(
 
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
     templates.env.filters["datetime_utc"] = _format_datetime_utc
+    templates.env.filters["format_bytes"] = format_bytes
+    templates.env.filters["format_bits"] = format_bits
+    templates.env.filters["format_number"] = format_number
+    templates.env.filters["format_percent"] = format_percent
     templates.env.globals.update(
         snmp_versions=("v2c", "v3"),
         security_levels=SECURITY_LEVELS,
@@ -364,6 +370,17 @@ def create_app(
     async def index(user: str = Depends(require_user)) -> RedirectResponse:
         return RedirectResponse("/devices", status_code=303)
 
+    @app.get("/flows", response_class=HTMLResponse)
+    async def flows_page(
+        request: Request,
+        period: str | None = None,
+        user: str = Depends(require_user),
+    ) -> HTMLResponse:
+        context = await build_flow_context(
+            repository, period, flow_port=os.environ.get("FLOW_PORT", "2055")
+        )
+        return render(request, "flows.html", context)
+
     # --- Список устройств ---
 
     async def _device_rows() -> tuple[list[dict[str, object]], dict[str, int]]:
@@ -420,6 +437,37 @@ def create_app(
             "devices.html",
             {"devices": rows, "counts": counts},
         )
+
+    # --- Встроенные дашборды ---
+
+    @app.get("/overview", response_class=HTMLResponse)
+    async def overview_page(
+        request: Request, user: str = Depends(require_user)
+    ) -> HTMLResponse:
+        rows, counts = await _device_rows()
+        loads = await repository.get_interface_loads()
+        load_total = await repository.get_interface_load_count()
+        return render(
+            request,
+            "overview.html",
+            {
+                "devices": rows,
+                "counts": counts,
+                "loads": loads,
+                "load_total": load_total,
+                "load_limit": 200,
+            },
+        )
+
+    @app.get("/traffic", response_class=HTMLResponse)
+    async def traffic_page(
+        request: Request,
+        interface_id: str | None = None,
+        period: str | None = None,
+        user: str = Depends(require_user),
+    ) -> HTMLResponse:
+        context = await build_traffic_context(repository, interface_id, period)
+        return render(request, "traffic.html", context)
 
     # --- Создание и редактирование ---
 

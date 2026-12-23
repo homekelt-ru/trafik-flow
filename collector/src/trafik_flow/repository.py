@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from psycopg import AsyncConnection, errors
@@ -19,6 +19,7 @@ from .device_store import (
     VersionConflictError,
     config_to_columns,
 )
+from .flows import FlowExporterDelta, FlowExporterStatus, FlowRecord
 from .models import InterfaceSnapshot, Sample
 
 logger = logging.getLogger(__name__)
@@ -66,6 +67,38 @@ INSERT INTO samples (
     %s, %s, %s
 )
 ON CONFLICT (time, interface_id) DO NOTHING
+"""
+
+_INSERT_FLOW_RECORD = """
+INSERT INTO flow_records (
+    time, exporter_ip, exporter_id, src_ip, dst_ip, protocol,
+    src_port, dst_port, input_if, output_if, direction, bytes, packets, flows
+) VALUES (
+    %s, %s::inet, %s, %s::inet, %s::inet, %s,
+    %s, %s, %s, %s, %s, %s, %s, %s
+)
+"""
+
+_UPSERT_FLOW_EXPORTER = """
+INSERT INTO flow_exporters (
+    exporter_ip, exporter_id, protocol_version, first_seen_at, last_seen_at,
+    packets_received, flows_received, parse_errors, dropped_packets,
+    dropped_records, last_error, updated_at
+) VALUES (
+    %s::inet, %s, %s, %s, %s,
+    %s, %s, %s, %s,
+    %s, %s, now()
+)
+ON CONFLICT (exporter_ip, exporter_id) DO UPDATE
+SET protocol_version = COALESCE(EXCLUDED.protocol_version, flow_exporters.protocol_version),
+    last_seen_at = GREATEST(flow_exporters.last_seen_at, EXCLUDED.last_seen_at),
+    packets_received = flow_exporters.packets_received + EXCLUDED.packets_received,
+    flows_received = flow_exporters.flows_received + EXCLUDED.flows_received,
+    parse_errors = flow_exporters.parse_errors + EXCLUDED.parse_errors,
+    dropped_packets = flow_exporters.dropped_packets + EXCLUDED.dropped_packets,
+    dropped_records = flow_exporters.dropped_records + EXCLUDED.dropped_records,
+    last_error = COALESCE(EXCLUDED.last_error, flow_exporters.last_error),
+    updated_at = now()
 """
 
 _MAX_ERROR_LENGTH = 1000
@@ -519,3 +552,524 @@ class Repository:
             )
             row = await cursor.fetchone()
             return row[0] if row else None
+
+    # --- Потоки NetFlow/IPFIX ---
+
+    async def save_flow_batch(
+        self,
+        flows: Sequence[FlowRecord],
+        exporters: Sequence[FlowExporterDelta],
+    ) -> None:
+        """Записать пачку агрегированных потоков и обновить счётчики экспортёров."""
+        if not flows and not exporters:
+            return
+        async with await self._connect() as conn:
+            async with conn.transaction():
+                if flows:
+                    rows = [
+                        (
+                            flow.timestamp,
+                            flow.exporter,
+                            flow.exporter_id,
+                            flow.src_ip,
+                            flow.dst_ip,
+                            flow.protocol,
+                            flow.src_port,
+                            flow.dst_port,
+                            flow.input_if,
+                            flow.output_if,
+                            flow.direction,
+                            flow.bytes,
+                            flow.packets,
+                            flow.flows,
+                        )
+                        for flow in flows
+                    ]
+                    async with conn.cursor() as cursor:
+                        await cursor.executemany(_INSERT_FLOW_RECORD, rows)
+                if exporters:
+                    exporter_rows = [
+                        (
+                            item.exporter,
+                            item.exporter_id,
+                            item.protocol_version,
+                            item.last_seen_at,
+                            item.last_seen_at,
+                            item.packets_received,
+                            item.flows_received,
+                            item.parse_errors,
+                            item.dropped_packets,
+                            item.dropped_records,
+                            item.last_error[:_MAX_ERROR_LENGTH]
+                            if item.last_error
+                            else None,
+                        )
+                        for item in exporters
+                    ]
+                    async with conn.cursor() as cursor:
+                        await cursor.executemany(_UPSERT_FLOW_EXPORTER, exporter_rows)
+
+    # --- Аналитика для встроенной веб-панели ---
+
+    async def get_interface_loads(self, limit: int = 200) -> list[dict[str, Any]]:
+        """Последний замер каждого активного интерфейса за последние 15 минут."""
+        async with await self._connect() as conn:
+            cursor = await conn.execute(
+                """
+                WITH latest AS (
+                    SELECT DISTINCT ON (s.interface_id)
+                        s.interface_id, s.time, s.in_bps, s.out_bps,
+                        s.utilization_in_pct, s.utilization_out_pct, s.oper_status
+                    FROM samples s
+                    WHERE s.time >= now() - INTERVAL '15 minutes'
+                    ORDER BY s.interface_id, s.time DESC
+                )
+                SELECT
+                    l.interface_id, d.id, d.name, i.name, i.alias,
+                    l.oper_status, l.time, l.in_bps, l.out_bps,
+                    l.utilization_in_pct, l.utilization_out_pct
+                FROM latest l
+                JOIN interfaces i ON i.id = l.interface_id
+                JOIN devices d ON d.id = i.device_id
+                WHERE i.present = true AND d.enabled = true
+                ORDER BY
+                    GREATEST(
+                        COALESCE(l.utilization_in_pct, 0),
+                        COALESCE(l.utilization_out_pct, 0)
+                    ) DESC,
+                    d.name,
+                    i.name
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            rows = await cursor.fetchall()
+        return [
+            {
+                "interface_id": int(row[0]),
+                "device_id": int(row[1]),
+                "device_name": row[2],
+                "interface_name": row[3],
+                "alias": row[4] or "",
+                "oper_status": row[5],
+                "time": row[6],
+                "in_bps": row[7],
+                "out_bps": row[8],
+                "util_in_pct": row[9],
+                "util_out_pct": row[10],
+            }
+            for row in rows
+        ]
+
+    async def get_interface_load_count(self) -> int:
+        """Число активных интерфейсов со свежими замерами (без ограничения выдачи)."""
+        async with await self._connect() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT count(DISTINCT s.interface_id)
+                FROM samples s
+                JOIN interfaces i ON i.id = s.interface_id
+                JOIN devices d ON d.id = i.device_id
+                WHERE s.time >= now() - INTERVAL '15 minutes'
+                  AND i.present = true AND d.enabled = true
+                """
+            )
+            row = await cursor.fetchone()
+        return int(row[0]) if row else 0
+
+    async def get_traffic_interfaces(self) -> list[dict[str, Any]]:
+        async with await self._connect() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT
+                    i.id, d.id, d.name, i.if_index, i.name, i.description,
+                    i.alias, i.speed_bps, i.oper_status
+                FROM interfaces i
+                JOIN devices d ON d.id = i.device_id
+                WHERE i.present = true AND d.enabled = true
+                ORDER BY d.name, i.name, i.if_index
+                """
+            )
+            rows = await cursor.fetchall()
+        return [
+            {
+                "id": int(row[0]),
+                "device_id": int(row[1]),
+                "device_name": row[2],
+                "if_index": int(row[3]),
+                "name": row[4],
+                "description": row[5] or "",
+                "alias": row[6] or "",
+                "speed_bps": row[7],
+                "oper_status": row[8],
+            }
+            for row in rows
+        ]
+
+    async def get_interface_traffic(
+        self,
+        interface_id: int,
+        since: datetime,
+        *,
+        hourly: bool = False,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Ряд скорости интерфейса: сырые замеры или часовые агрегаты."""
+        if until is None:
+            until = datetime.now(timezone.utc)
+        async with await self._connect() as conn:
+            if hourly:
+                cursor = await conn.execute(
+                    """
+                    SELECT
+                        bucket, avg_in_bps, avg_out_bps, max_in_bps, max_out_bps,
+                        avg_in_util_pct, avg_out_util_pct,
+                        in_errors, out_errors, in_discards, out_discards
+                    FROM samples_hourly
+                    WHERE interface_id = %s AND bucket >= %s AND bucket <= %s
+                    ORDER BY bucket
+                    """,
+                    (interface_id, since, until),
+                )
+                rows = await cursor.fetchall()
+                return [
+                    {
+                        "time": row[0],
+                        "in_bps": row[1],
+                        "out_bps": row[2],
+                        "max_in_bps": row[3],
+                        "max_out_bps": row[4],
+                        "util_in_pct": row[5],
+                        "util_out_pct": row[6],
+                        "errors": int((row[7] or 0) + (row[8] or 0)),
+                        "discards": int((row[9] or 0) + (row[10] or 0)),
+                        "oper_status": None,
+                    }
+                    for row in rows
+                ]
+
+            cursor = await conn.execute(
+                """
+                SELECT
+                    time, in_bps, out_bps, utilization_in_pct, utilization_out_pct,
+                    oper_status, in_errors_delta, out_errors_delta,
+                    in_discards_delta, out_discards_delta
+                FROM samples
+                WHERE interface_id = %s AND time >= %s AND time <= %s
+                ORDER BY time
+                """,
+                (interface_id, since, until),
+            )
+            rows = await cursor.fetchall()
+        return [
+            {
+                "time": row[0],
+                "in_bps": row[1],
+                "out_bps": row[2],
+                "max_in_bps": row[1],
+                "max_out_bps": row[2],
+                "util_in_pct": row[3],
+                "util_out_pct": row[4],
+                "errors": int((row[6] or 0) + (row[7] or 0)),
+                "discards": int((row[8] or 0) + (row[9] or 0)),
+                "oper_status": row[5],
+            }
+            for row in rows
+        ]
+
+    async def get_flow_summary(
+        self, since: datetime, *, until: datetime | None = None
+    ) -> dict[str, int]:
+        if until is None:
+            until = datetime.now(timezone.utc)
+        async with await self._connect() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT
+                    COALESCE(sum(bytes), 0)::bigint,
+                    COALESCE(sum(packets), 0)::bigint,
+                    COALESCE(sum(flows), 0)::bigint,
+                    count(DISTINCT src_ip),
+                    count(DISTINCT dst_ip),
+                    count(DISTINCT protocol),
+                    count(DISTINCT exporter_ip)
+                FROM flow_records
+                WHERE time >= %s AND time <= %s
+                """,
+                (since, until),
+            )
+            row = await cursor.fetchone()
+        assert row is not None
+        return {
+            "bytes": int(row[0]),
+            "packets": int(row[1]),
+            "flows": int(row[2]),
+            "sources": int(row[3]),
+            "destinations": int(row[4]),
+            "protocols": int(row[5]),
+            "exporters": int(row[6]),
+        }
+
+    async def get_flow_timeseries(
+        self,
+        since: datetime,
+        bucket_seconds: int,
+        *,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        if until is None:
+            until = datetime.now(timezone.utc)
+        # bucket_seconds формируется маршрутом из фиксированного набора значений.
+        interval = f"{int(bucket_seconds)} seconds"
+        async with await self._connect() as conn:
+            cursor = await conn.execute(
+                f"""
+                SELECT
+                    time_bucket(INTERVAL '{interval}', time) AS bucket,
+                    protocol,
+                    sum(bytes)::bigint,
+                    sum(packets)::bigint
+                FROM flow_records
+                WHERE time >= %s AND time <= %s
+                GROUP BY bucket, protocol
+                ORDER BY bucket, protocol
+                """,
+                (since, until),
+            )
+            rows = await cursor.fetchall()
+        return [
+            {
+                "time": row[0],
+                "protocol": int(row[1]),
+                "bytes": int(row[2]),
+                "packets": int(row[3]),
+            }
+            for row in rows
+        ]
+
+    async def get_flow_protocols(
+        self, since: datetime, *, until: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        if until is None:
+            until = datetime.now(timezone.utc)
+        async with await self._connect() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT
+                    protocol,
+                    flow_protocol_name(protocol),
+                    sum(bytes)::bigint,
+                    sum(packets)::bigint,
+                    sum(flows)::bigint,
+                    count(DISTINCT src_ip),
+                    count(DISTINCT dst_ip)
+                FROM flow_records
+                WHERE time >= %s AND time <= %s
+                GROUP BY protocol
+                ORDER BY sum(bytes) DESC, protocol
+                """,
+                (since, until),
+            )
+            rows = await cursor.fetchall()
+        return [
+            {
+                "protocol": int(row[0]),
+                "name": row[1],
+                "bytes": int(row[2]),
+                "packets": int(row[3]),
+                "flows": int(row[4]),
+                "sources": int(row[5]),
+                "destinations": int(row[6]),
+            }
+            for row in rows
+        ]
+
+    async def get_top_flow_sources(
+        self,
+        since: datetime,
+        limit: int = 15,
+        *,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        if until is None:
+            until = datetime.now(timezone.utc)
+        async with await self._connect() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT
+                    host(src_ip), sum(bytes)::bigint, sum(packets)::bigint,
+                    sum(flows)::bigint, count(DISTINCT dst_ip)
+                FROM flow_records
+                WHERE time >= %s AND time <= %s
+                GROUP BY src_ip
+                ORDER BY sum(bytes) DESC, host(src_ip)
+                LIMIT %s
+                """,
+                (since, until, limit),
+            )
+            rows = await cursor.fetchall()
+        return [
+            {
+                "ip": row[0],
+                "bytes": int(row[1]),
+                "packets": int(row[2]),
+                "flows": int(row[3]),
+                "destinations": int(row[4]),
+            }
+            for row in rows
+        ]
+
+    async def get_top_flow_destinations(
+        self,
+        since: datetime,
+        limit: int = 15,
+        *,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        if until is None:
+            until = datetime.now(timezone.utc)
+        async with await self._connect() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT
+                    host(dst_ip), sum(bytes)::bigint, sum(packets)::bigint,
+                    sum(flows)::bigint, count(DISTINCT src_ip)
+                FROM flow_records
+                WHERE time >= %s AND time <= %s
+                GROUP BY dst_ip
+                ORDER BY sum(bytes) DESC, host(dst_ip)
+                LIMIT %s
+                """,
+                (since, until, limit),
+            )
+            rows = await cursor.fetchall()
+        return [
+            {
+                "ip": row[0],
+                "bytes": int(row[1]),
+                "packets": int(row[2]),
+                "flows": int(row[3]),
+                "sources": int(row[4]),
+            }
+            for row in rows
+        ]
+
+    async def get_top_flow_conversations(
+        self,
+        since: datetime,
+        limit: int = 50,
+        *,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        if until is None:
+            until = datetime.now(timezone.utc)
+        async with await self._connect() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT
+                    host(src_ip), host(dst_ip), protocol,
+                    flow_protocol_name(protocol),
+                    src_port, dst_port,
+                    sum(bytes)::bigint, sum(packets)::bigint, sum(flows)::bigint
+                FROM flow_records
+                WHERE time >= %s AND time <= %s
+                GROUP BY src_ip, dst_ip, protocol, src_port, dst_port
+                ORDER BY sum(bytes) DESC
+                LIMIT %s
+                """,
+                (since, until, limit),
+            )
+            rows = await cursor.fetchall()
+        return [
+            {
+                "src_ip": row[0],
+                "dst_ip": row[1],
+                "protocol": int(row[2]),
+                "protocol_name": row[3],
+                "src_port": row[4],
+                "dst_port": row[5],
+                "bytes": int(row[6]),
+                "packets": int(row[7]),
+                "flows": int(row[8]),
+            }
+            for row in rows
+        ]
+
+    async def get_top_flow_ports(
+        self,
+        since: datetime,
+        limit: int = 20,
+        *,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        if until is None:
+            until = datetime.now(timezone.utc)
+        async with await self._connect() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT
+                    dst_port, protocol, flow_protocol_name(protocol),
+                    sum(bytes)::bigint, sum(packets)::bigint,
+                    count(DISTINCT src_ip)
+                FROM flow_records
+                WHERE time >= %s AND time <= %s
+                GROUP BY dst_port, protocol
+                ORDER BY sum(bytes) DESC
+                LIMIT %s
+                """,
+                (since, until, limit),
+            )
+            rows = await cursor.fetchall()
+        return [
+            {
+                "dst_port": row[0],
+                "protocol": int(row[1]),
+                "protocol_name": row[2],
+                "bytes": int(row[3]),
+                "packets": int(row[4]),
+                "sources": int(row[5]),
+            }
+            for row in rows
+        ]
+
+    async def list_flow_exporters(self, limit: int = 500) -> list[FlowExporterStatus]:
+        async with await self._connect() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT host(exporter_ip), exporter_id, protocol_version,
+                       first_seen_at, last_seen_at, packets_received,
+                       flows_received, parse_errors, dropped_packets,
+                       dropped_records, last_error
+                FROM flow_exporters
+                ORDER BY last_seen_at DESC, exporter_ip
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            rows = await cursor.fetchall()
+        return [
+            FlowExporterStatus(
+                exporter=str(row[0]),
+                exporter_id=int(row[1]),
+                protocol_version=int(row[2]) if row[2] is not None else None,
+                first_seen_at=row[3],
+                last_seen_at=row[4],
+                packets_received=int(row[5]),
+                flows_received=int(row[6]),
+                parse_errors=int(row[7]),
+                dropped_packets=int(row[8]),
+                dropped_records=int(row[9]),
+                last_error=row[10],
+            )
+            for row in rows
+        ]
+
+    async def prune_flow_exporters(self, older_than: datetime) -> int:
+        """Удалить записи экспортёров, не присылавших пакеты с указанного времени."""
+        async with await self._connect() as conn:
+            async with conn.transaction():
+                cursor = await conn.execute(
+                    "DELETE FROM flow_exporters WHERE last_seen_at < %s",
+                    (older_than,),
+                )
+                return int(cursor.rowcount or 0)
