@@ -136,7 +136,9 @@ docker compose run --rm collector trafik-collector --once --log-level DEBUG
 
 ## 4. Переменные окружения
 
-Файл `.env` (шаблон — `.env.example`):
+Файл `.env` (шаблон — `.env.example`). Для чистой установки все пароли и ключи автоматически генерирует `./install.sh` (раздел 4 [INSTALL.md](../INSTALL.md)); при ручной установке значения нужно заполнить самостоятельно.
+
+Переменные:
 
 | Переменная | По умолчанию | Назначение |
 | --- | --- | --- |
@@ -165,12 +167,17 @@ docker compose run --rm collector trafik-collector --once --log-level DEBUG
 
 ## 5. Запуск и первая проверка
 
+Для чистой установки используйте `./install.sh` из корня проекта: он создаст `.env` со случайными паролями и ключами, спросит порты, выполнит `docker compose up -d --build` и дождётся готовности админки.
+
+Если нужно только подготовить `.env` без запуска Docker (например, чтобы затем запустить сервисы вручную):
+
 ```bash
-cp .env.example .env
-# впишите пароли, ADMIN_SESSION_SECRET и SECRETS_KEY (см. INSTALL.md)
+./install.sh --no-start
 docker compose up -d --build
 docker compose ps
 ```
+
+Полностью ручной вариант (без скрипта): скопируйте `.env.example` в `.env`, заполните пароли и ключи в редакторе (см. [INSTALL.md](../INSTALL.md), раздел 5), затем выполните `docker compose up -d --build`.
 
 Порядок запуска: `db` (healthcheck) → `migrate` (миграции и политики, завершается с кодом 0) → `collector`, `admin` и `grafana`. Если `migrate` завершился ошибкой, остальные сервисы не запустятся; смотрите `docker compose logs migrate`.
 

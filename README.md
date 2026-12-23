@@ -6,6 +6,7 @@
 
 ## Возможности
 
+- **Установочный скрипт `install.sh`**: сам генерирует пароли и ключи в `.env`, спрашивает порты админки и Grafana, проверяет их занятость и запускает сервисы.
 - **Веб-админка устройств**: добавление, редактирование, включение/отключение, удаление и проверка подключения без правки файлов и перезапуска коллектора.
 - SNMP v2c и SNMP v3 (`noAuthNoPriv`, `authNoPriv`, `authPriv`).
 - Автообнаружение интерфейсов по стандартным MIB `IF-MIB`, фильтрация по имени, описанию и alias.
@@ -50,41 +51,46 @@
 
 ## Быстрый старт
 
-Требования: Docker Engine с Docker Compose v2.24+ (нужен `env_file` с `required: false`), сетевой доступ по UDP к SNMP-портам устройств и включённый на устройствах SNMP.
+Требования: Linux, Docker Engine с Docker Compose v2.24+ (нужен `env_file` с `required: false`), сетевой доступ по UDP к SNMP-портам устройств и включённый на устройствах SNMP.
 
 ```bash
-cp .env.example .env
+git clone https://github.com/homekelt-ru/trafik-flow.git
+cd trafik-flow
+./install.sh
 ```
 
-В `.env` замените пароли и секреты. Удобно сгенерировать их в hex-виде:
+Скрипт `install.sh`:
+
+- создаёт `.env` и **автоматически генерирует** все пароли и ключи (`POSTGRES_PASSWORD`, `GRAFANA_DB_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET`, `SECRETS_KEY`) — на экран они не выводятся, файл получает права `600`;
+- спрашивает порты админ-панели (`[8081]`) и Grafana (`[3000]`), проверяет, что они свободны и различаются;
+- собирает образы, запускает контейнеры и ждёт готовности админ-панели;
+- повторный запуск безопасен: существующие `.env`, пароли и порты не меняются (недостающие после обновления переменные добавляются).
+
+Полезные варианты:
 
 ```bash
-for key in POSTGRES_PASSWORD GRAFANA_DB_PASSWORD GRAFANA_ADMIN_PASSWORD ADMIN_PASSWORD; do
-  value=$(openssl rand -hex 24)
-  sed -i "s|^${key}=.*|${key}=${value}|" .env
-done
-for key in ADMIN_SESSION_SECRET SECRETS_KEY; do
-  value=$(openssl rand -hex 32)
-  sed -i "s|^${key}=.*|${key}=${value}|" .env
-done
-chmod 600 .env
+./install.sh --admin-port 8082 --grafana-port 8080   # задать порты без вопросов
+./install.sh --non-interactive                       # без вопросов, порты по умолчанию/из параметров
+./install.sh --no-start                              # только подготовить .env
+./install.sh --install-docker                        # установить Docker, если его нет
 ```
 
-Запуск:
+Пароли для входа:
 
 ```bash
-docker compose up -d --build
-docker compose ps
-docker compose logs -f collector
+grep '^ADMIN_PASSWORD=' .env            # админ-панель, логин ADMIN_USERNAME (admin)
+grep '^GRAFANA_ADMIN_PASSWORD=' .env    # Grafana, логин GRAFANA_ADMIN_USER (admin)
 ```
 
-1. Откройте админ-панель: `http://<IP-сервера>:8081` (порт задаётся `ADMIN_PORT` в `.env`). Логин и пароль — `ADMIN_USERNAME` и `ADMIN_PASSWORD`.
+1. Откройте админ-панель: `http://<IP-сервера>:<ADMIN_PORT>` (по умолчанию `8081`). Логин и пароль — `ADMIN_USERNAME` и `ADMIN_PASSWORD`.
 2. Нажмите **«Добавить устройство»**, укажите имя, адрес, UDP-порт SNMP, доступ (v2c community или v3 пользователь/пароли), при необходимости интервал и фильтры. Сохраните.
 3. Нажмите **«Проверить»** в списке устройств — админка выполнит реальный SNMP-опрос и покажет число полученных интерфейсов либо ошибку.
 4. Коллектор забирает новые и изменённые настройки из БД в течение нескольких секунд, перезапуск не нужен.
-5. Grafana: `http://<IP-сервера>:3000` (порт задаётся `GRAFANA_PORT` в `.env`), логин `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD`. Дашборды — в папке **Trafik Flow**.
+5. Grafana: `http://<IP-сервера>:<GRAFANA_PORT>` (по умолчанию `3000`), логин `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD`. Дашборды — в папке **Trafik Flow**.
 
 Первый замер после добавления устройства не содержит скоростей (нужны два замера для расчёта дельты), поэтому графики заполняются после второго цикла опроса.
+
+Ручной вариант установки без скрипта (создание `.env` и запуск вручную) и установка Docker описаны в [INSTALL.md](INSTALL.md).
 
 ### Если устройства уже были описаны в YAML
 
@@ -173,6 +179,7 @@ TEST_DATABASE_URL=postgresql://trafik:test@127.0.0.1:55432/trafik_test pytest -m
 .
 ├── INSTALL.md                   # пошаговая установка
 ├── README.md
+├── install.sh                   # установка: генерация .env, порты, запуск
 ├── compose.yaml
 ├── .env.example
 ├── config/
