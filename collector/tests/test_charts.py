@@ -287,9 +287,9 @@ async def test_build_flow_context() -> None:
     assert context["has_filters"] is False
     flow_chart = str(context["flow_chart"])
     assert "TCP" in flow_chart
-    # Пропущенная минутная корзина заполнена нулём: путь содержит все 61 точку
+    # Пропущенные 5-минутные корзины заполнены нулём: путь содержит все точки
     # часового периода, а не только две присутствующие.
-    assert flow_chart.count(" L ") >= 100
+    assert flow_chart.count(" L ") >= 20
     assert "<svg" in str(context["source_chart"])
     assert context["exporters"][0]["protocol_label"] == "NetFlow v9"
     assert context["conversation_rows"][0]["dst_port"] == 443
@@ -311,6 +311,25 @@ async def test_build_flow_context() -> None:
     }
     assert filtered["has_filters"] is True
     assert "IMAP" in filtered["service_options"]
+
+    # С IP-фильтром график использует гранулярность pairs-агрегата.
+    filtered_6h = await build_flow_context(
+        _FakeFlowRepo(),  # type: ignore[arg-type]
+        "6h",
+        flow_port="2055",
+        src_ip="10.0.0.1",
+    )
+    assert filtered_6h["bucket_seconds"] == 3600
+    assert filtered_6h["since"].minute == 0
+    assert filtered_6h["since"].second == 0
+    filtered_30d = await build_flow_context(
+        _FakeFlowRepo(),  # type: ignore[arg-type]
+        "30d",
+        flow_port="2055",
+        src_ip="10.0.0.1",
+    )
+    assert filtered_30d["bucket_seconds"] == 86400
+    assert filtered_30d["since"].hour == 0
 
 
 class _FakeTrafficRepo:

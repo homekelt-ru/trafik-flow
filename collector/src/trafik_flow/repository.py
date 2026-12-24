@@ -23,7 +23,7 @@ from .device_store import (
     VersionConflictError,
     config_to_columns,
 )
-from .flows import FlowExporterDelta, FlowExporterStatus, FlowRecord
+from .flows import FlowExporterDelta, FlowExporterStatus, FlowRecord, flow_service_name
 from .models import InterfaceSnapshot, Sample
 
 logger = logging.getLogger(__name__)
@@ -82,6 +82,158 @@ COPY flow_records (
     src_port, dst_port, input_if, output_if, direction, bytes, packets, flows
 ) FROM STDIN
 """
+
+_ROLLUP_CASTS = {
+    "bucket": "timestamptz[]",
+    "exporter_ip": "inet[]",
+    "protocol": "smallint[]",
+    "service": "text[]",
+    "dst_port": "integer[]",
+    "src_ip": "inet[]",
+    "dst_ip": "inet[]",
+    "bytes": "bigint[]",
+    "packets": "bigint[]",
+    "flows": "bigint[]",
+}
+
+_ROLLUP_COMMON: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("stats", ("exporter_ip", "protocol", "service")),
+    ("sources", ("src_ip",)),
+    ("destinations", ("dst_ip",)),
+    ("ports", ("protocol", "service", "dst_port")),
+    ("pairs", ("exporter_ip", "protocol", "service", "src_ip", "dst_ip")),
+)
+
+_ROLLUP_SPECS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = tuple(
+    (
+        f"flow_{kind}_5m",
+        ("bucket", *keys),
+        ("bytes", "packets", "flows"),
+    )
+    for kind, keys in _ROLLUP_COMMON
+)
+
+
+def _rollup_upsert_sql(
+    table: str, keys: tuple[str, ...], values: tuple[str, ...]
+) -> str:
+    columns = (*keys, *values)
+    arrays = ", ".join(f"%s::{_ROLLUP_CASTS[column]}" for column in columns)
+    assignments = ", ".join(
+        f"{value} = {table}.{value} + EXCLUDED.{value}" for value in values
+    )
+    return (
+        f"INSERT INTO {table} ({', '.join(columns)}) "
+        f"SELECT * FROM unnest({arrays}) "
+        f"ON CONFLICT ({', '.join(keys)}) DO UPDATE SET {assignments}"
+    )
+
+
+_ROLLUP_SQL = {
+    table: _rollup_upsert_sql(table, keys, values)
+    for table, keys, values in _ROLLUP_SPECS
+}
+
+
+def _bucket_5m(timestamp: datetime) -> datetime:
+    utc = timestamp.astimezone(timezone.utc)
+    return utc.replace(minute=(utc.minute // 5) * 5, second=0, microsecond=0)
+
+
+def _bucket_hour(timestamp: datetime) -> datetime:
+    return timestamp.astimezone(timezone.utc).replace(
+        minute=0, second=0, microsecond=0
+    )
+
+
+def _bucket_day(timestamp: datetime) -> datetime:
+    return timestamp.astimezone(timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+
+
+def _collect_flow_rollups(
+    flows: Sequence[FlowRecord],
+) -> tuple[dict[str, list[tuple[Any, ...]]], list[datetime]]:
+    """Сгруппировать пачку потоков в 5-минутные агрегаты для дашборда."""
+    stats: dict[tuple[datetime, str, int, str], list[int]] = {}
+    sources: dict[tuple[datetime, str], list[int]] = {}
+    destinations: dict[tuple[datetime, str], list[int]] = {}
+    ports: dict[tuple[datetime, int, str, int], list[int]] = {}
+    pairs: dict[tuple[datetime, str, int, str, str, str], list[int]] = {}
+    dirty_hours: set[datetime] = set()
+
+    for flow in flows:
+        bucket = _bucket_5m(flow.timestamp)
+        dirty_hours.add(_bucket_hour(bucket))
+        service = flow_service_name(flow.protocol, flow.src_port, flow.dst_port)
+        dst_port = -1 if flow.dst_port is None else flow.dst_port
+        b, p, f = flow.bytes, flow.packets, flow.flows
+
+        key = (bucket, flow.exporter, flow.protocol, service)
+        row = stats.get(key)
+        if row is None:
+            stats[key] = [b, p, f]
+        else:
+            row[0] += b
+            row[1] += p
+            row[2] += f
+
+        key_src = (bucket, flow.src_ip)
+        row = sources.get(key_src)
+        if row is None:
+            sources[key_src] = [b, p, f]
+        else:
+            row[0] += b
+            row[1] += p
+            row[2] += f
+
+        key_dst = (bucket, flow.dst_ip)
+        row = destinations.get(key_dst)
+        if row is None:
+            destinations[key_dst] = [b, p, f]
+        else:
+            row[0] += b
+            row[1] += p
+            row[2] += f
+
+        key_port = (bucket, flow.protocol, service, dst_port)
+        row = ports.get(key_port)
+        if row is None:
+            ports[key_port] = [b, p, f]
+        else:
+            row[0] += b
+            row[1] += p
+            row[2] += f
+
+        key_pair = (
+            bucket,
+            flow.exporter,
+            flow.protocol,
+            service,
+            flow.src_ip,
+            flow.dst_ip,
+        )
+        row = pairs.get(key_pair)
+        if row is None:
+            pairs[key_pair] = [b, p, f]
+        else:
+            row[0] += b
+            row[1] += p
+            row[2] += f
+
+    return (
+        {
+            "flow_stats_5m": [(*key, *value) for key, value in stats.items()],
+            "flow_sources_5m": [(*key, *value) for key, value in sources.items()],
+            "flow_destinations_5m": [
+                (*key, *value) for key, value in destinations.items()
+            ],
+            "flow_ports_5m": [(*key, *value) for key, value in ports.items()],
+            "flow_pairs_5m": [(*key, *value) for key, value in pairs.items()],
+        },
+        sorted(dirty_hours),
+    )
 
 _UPSERT_FLOW_EXPORTER = """
 INSERT INTO flow_exporters (
@@ -143,6 +295,39 @@ def _flow_conditions(
     src_ip: str | None,
     dst_ip: str | None,
     service: str | None,
+    table: str,
+) -> tuple[str, list[Any]]:
+    # Агрегаты хранят корзины по времени начала; включаем корзину, в которую
+    # попадает since, чтобы не терять данные у левой границы периода.
+    if "_1d" in table:
+        bucket_interval = "1 day"
+    elif "_1h" in table:
+        bucket_interval = "1 hour"
+    else:
+        bucket_interval = "5 minutes"
+    clauses = [
+        f"bucket >= time_bucket(INTERVAL '{bucket_interval}', %s)",
+        "bucket <= %s",
+    ]
+    params: list[Any] = [since, until]
+    for column, value in (("src_ip", src_ip), ("dst_ip", dst_ip)):
+        condition = _ip_filter_condition(column, value)
+        if condition is not None:
+            clauses.append(condition[0])
+            params.append(condition[1])
+    cleaned_service = _safe_filter_text(service, 128)
+    if cleaned_service:
+        clauses.append("service = %s")
+        params.append(cleaned_service)
+    return " AND ".join(clauses), params
+
+
+def _raw_flow_conditions(
+    since: datetime,
+    until: datetime,
+    src_ip: str | None,
+    dst_ip: str | None,
+    service: str | None,
 ) -> tuple[str, list[Any]]:
     clauses = ["time >= %s", "time <= %s"]
     params: list[Any] = [since, until]
@@ -158,7 +343,44 @@ def _flow_conditions(
     return " AND ".join(clauses), params
 
 
+def _has_ip_filters(src_ip: str | None, dst_ip: str | None) -> bool:
+    return bool(_safe_filter_text(src_ip, 64) or _safe_filter_text(dst_ip, 64))
+
+
+def _has_flow_filters(
+    src_ip: str | None, dst_ip: str | None, service: str | None
+) -> bool:
+    return _has_ip_filters(src_ip, dst_ip) or bool(_safe_filter_text(service, 128))
+
+
+def _flow_stats_table(since: datetime, until: datetime) -> str:
+    # Небольшой запас на выравнивание since по границе часа/суток.
+    if until - since > timedelta(hours=37):
+        return "flow_stats_1h_live"
+    return "flow_stats_5m"
+
+
+def _flow_dimension_table(kind: str, since: datetime, until: datetime) -> str:
+    span = until - since
+    if span <= timedelta(hours=1, minutes=10):
+        suffix = "5m"
+    elif span <= timedelta(hours=37):
+        suffix = "1h_live"
+    else:
+        suffix = "1d_live"
+    return f"flow_{kind}_{suffix}"
+
+
+def _flow_table_granularity(table: str) -> int:
+    if "_1d" in table:
+        return 86400
+    if "_1h" in table:
+        return 3600
+    return 300
+
+
 _MAX_ERROR_LENGTH = 1000
+_ROLLUP_REFRESH_LOCK_ID = 815_202_001
 
 
 def _row_to_stored_device(row: tuple[Any, ...]) -> StoredDevice:
@@ -781,6 +1003,29 @@ class Repository:
                         async with cursor.copy(_COPY_FLOW_RECORDS) as copy:
                             for row in rows:
                                 await copy.write_row(row)
+                    rollups, dirty_hours = _collect_flow_rollups(flows)
+                    for table, _keys, _values in _ROLLUP_SPECS:
+                        rollup_rows = rollups[table]
+                        if not rollup_rows:
+                            continue
+                        await conn.execute(
+                            _ROLLUP_SQL[table],
+                            tuple(
+                                list(column)
+                                for column in zip(*rollup_rows, strict=True)
+                            ),
+                        )
+                    if dirty_hours:
+                        await conn.execute(
+                            """
+                            INSERT INTO flow_rollup_dirty (bucket, changed_at)
+                            SELECT bucket, clock_timestamp()
+                            FROM unnest(%s::timestamptz[]) AS t(bucket)
+                            ON CONFLICT (bucket) DO UPDATE
+                            SET changed_at = EXCLUDED.changed_at
+                            """,
+                            (dirty_hours,),
+                        )
                 if exporters:
                     exporter_rows = [
                         (
@@ -802,6 +1047,261 @@ class Repository:
                     ]
                     async with conn.cursor() as cursor:
                         await cursor.executemany(_UPSERT_FLOW_EXPORTER, exporter_rows)
+
+    async def _recompute_hour_range(
+        self, conn: AsyncConnection, start_hour: datetime, end_hour: datetime
+    ) -> None:
+        if start_hour >= end_hour:
+            return
+        for kind, keys in _ROLLUP_COMMON:
+            key_sql = ", ".join(keys)
+            group_sql = ", ".join(str(i) for i in range(1, len(keys) + 2))
+            await conn.execute(
+                f"""
+                INSERT INTO flow_{kind}_1h (
+                    bucket, {key_sql}, bytes, packets, flows
+                )
+                SELECT
+                    time_bucket(INTERVAL '1 hour', bucket),
+                    {key_sql},
+                    sum(bytes)::bigint,
+                    sum(packets)::bigint,
+                    sum(flows)::bigint
+                FROM flow_{kind}_5m
+                WHERE bucket >= %s AND bucket < %s
+                GROUP BY {group_sql}
+                ON CONFLICT (bucket, {key_sql}) DO UPDATE
+                SET bytes = EXCLUDED.bytes,
+                    packets = EXCLUDED.packets,
+                    flows = EXCLUDED.flows
+                """,
+                (start_hour, end_hour),
+            )
+
+    async def _recompute_day_range(
+        self, conn: AsyncConnection, start_day: datetime, end_day: datetime
+    ) -> None:
+        if start_day >= end_day:
+            return
+        for kind, keys in _ROLLUP_COMMON:
+            if kind == "stats":
+                continue
+            key_sql = ", ".join(keys)
+            group_sql = ", ".join(str(i) for i in range(1, len(keys) + 2))
+            await conn.execute(
+                f"""
+                INSERT INTO flow_{kind}_1d (
+                    bucket, {key_sql}, bytes, packets, flows
+                )
+                SELECT
+                    time_bucket(INTERVAL '1 day', bucket),
+                    {key_sql},
+                    sum(bytes)::bigint,
+                    sum(packets)::bigint,
+                    sum(flows)::bigint
+                FROM flow_{kind}_1h
+                WHERE bucket >= %s AND bucket < %s
+                GROUP BY {group_sql}
+                ON CONFLICT (bucket, {key_sql}) DO UPDATE
+                SET bytes = EXCLUDED.bytes,
+                    packets = EXCLUDED.packets,
+                    flows = EXCLUDED.flows
+                """,
+                (start_day, end_day),
+            )
+
+    async def refresh_flow_rollups(self, *, as_of: datetime | None = None) -> None:
+        """Идемпотентно пересобрать 1h/1d из 5m по изменённым часам/суткам.
+
+        Очередь flow_rollup_dirty отмечает часы, в которые писались 5m-суммы.
+        Пересборка часа/суток — replace-upsert из 5m/1h (а не прибавление),
+        поэтому повторные/параллельные запуски и опоздавшие потоки не
+        задваивают счётчики. Advisory lock сериализует несколько коллекторов.
+        """
+        reference = as_of if as_of is not None else datetime.now(timezone.utc)
+        utc = reference.astimezone(timezone.utc)
+        closed_hour = _bucket_hour(utc)
+        closed_day = _bucket_day(utc)
+        async with self._connection() as conn:
+            async with conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '5s'")
+                await conn.execute("SET LOCAL statement_timeout = '30000ms'")
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(%s)", (_ROLLUP_REFRESH_LOCK_ID,)
+                )
+                cursor = await conn.execute(
+                    "SELECT hours_ready_until, days_ready_until "
+                    "FROM flow_rollup_state WHERE id = 1"
+                )
+                state = await cursor.fetchone()
+                if state is None:
+                    cursor = await conn.execute(
+                        "SELECT min(bucket) FROM flow_stats_5m"
+                    )
+                    first = await cursor.fetchone()
+                    if first is not None and first[0] is not None:
+                        start_hour = _bucket_hour(first[0])
+                        await self._recompute_hour_range(
+                            conn, start_hour, closed_hour
+                        )
+                        start_day = _bucket_day(first[0])
+                        await self._recompute_day_range(conn, start_day, closed_day)
+                    await conn.execute(
+                        "INSERT INTO flow_rollup_state "
+                        "(id, hours_ready_until, days_ready_until) "
+                        "VALUES (1, %s, %s) "
+                        "ON CONFLICT (id) DO UPDATE "
+                        "SET hours_ready_until = EXCLUDED.hours_ready_until, "
+                        "days_ready_until = EXCLUDED.days_ready_until",
+                        (closed_hour, closed_day),
+                    )
+                    await conn.execute("DELETE FROM flow_rollup_dirty")
+                    return
+
+                hours_ready, days_ready = state
+                if hours_ready.tzinfo is None:
+                    hours_ready = hours_ready.replace(tzinfo=timezone.utc)
+                if days_ready.tzinfo is None:
+                    days_ready = days_ready.replace(tzinfo=timezone.utc)
+
+                cursor = await conn.execute(
+                    "SELECT bucket, changed_at FROM flow_rollup_dirty "
+                    "WHERE bucket < %s ORDER BY bucket",
+                    (closed_hour,),
+                )
+                dirty_rows = await cursor.fetchall()
+                dirty_map = {row[0]: row[1] for row in dirty_rows}
+
+                if hours_ready < closed_hour:
+                    await self._recompute_hour_range(conn, hours_ready, closed_hour)
+                for hour_bucket in sorted(dirty_map):
+                    if hour_bucket < hours_ready:
+                        await self._recompute_hour_range(
+                            conn, hour_bucket, hour_bucket + timedelta(hours=1)
+                        )
+
+                if days_ready < closed_day:
+                    await self._recompute_day_range(conn, days_ready, closed_day)
+                for hour_bucket in sorted(dirty_map):
+                    day_bucket = _bucket_day(hour_bucket)
+                    if day_bucket >= closed_day:
+                        continue
+                    if days_ready < closed_day and day_bucket >= days_ready:
+                        continue
+                    await self._recompute_day_range(
+                        conn, day_bucket, day_bucket + timedelta(days=1)
+                    )
+
+                new_hours = max(hours_ready, closed_hour)
+                new_days = max(days_ready, closed_day)
+                # Удаляем только те записи очереди, которые не изменились во
+                # время пересчёта (иначе следующий запуск обработает их снова).
+                for hour_bucket, changed_at in dirty_map.items():
+                    await conn.execute(
+                        "DELETE FROM flow_rollup_dirty "
+                        "WHERE bucket = %s AND changed_at = %s",
+                        (hour_bucket, changed_at),
+                    )
+                await conn.execute(
+                    "UPDATE flow_rollup_state "
+                    "SET hours_ready_until = %s, days_ready_until = %s WHERE id = 1",
+                    (new_hours, new_days),
+                )
+
+    async def rebuild_recent_flow_rollups(
+        self, *, minutes: int = 30, as_of: datetime | None = None
+    ) -> None:
+        """Пересобрать 5m-агрегаты за последние минуты из сырых flow_records.
+
+        Запускается при старте коллектора: подхватывает строки, записанные
+        старым контейнером во время миграции/перезапуска, и исключает
+        расхождение агрегатов с flow_records.
+        """
+        reference = as_of if as_of is not None else datetime.now(timezone.utc)
+        utc = reference.astimezone(timezone.utc)
+        start = _bucket_5m(utc - timedelta(minutes=max(1, minutes)))
+        async with self._connection() as conn:
+            async with conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '5s'")
+                await conn.execute("SET LOCAL statement_timeout = '30000ms'")
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(%s)", (_ROLLUP_REFRESH_LOCK_ID,)
+                )
+                for kind, _keys in _ROLLUP_COMMON:
+                    await conn.execute(
+                        f"DELETE FROM flow_{kind}_5m WHERE bucket >= %s", (start,)
+                    )
+                backfill_sql = (
+                    """
+                    INSERT INTO flow_stats_5m (
+                        bucket, exporter_ip, protocol, service, bytes, packets, flows
+                    )
+                    SELECT time_bucket(INTERVAL '5 minutes', time), exporter_ip,
+                           protocol,
+                           flow_service_name(protocol, src_port, dst_port),
+                           sum(bytes)::bigint, sum(packets)::bigint,
+                           sum(flows)::bigint
+                    FROM flow_records WHERE time >= %s AND time <= %s
+                    GROUP BY 1, 2, 3, 4
+                    """,
+                    """
+                    INSERT INTO flow_sources_5m (bucket, src_ip, bytes, packets, flows)
+                    SELECT time_bucket(INTERVAL '5 minutes', time), src_ip,
+                           sum(bytes)::bigint, sum(packets)::bigint,
+                           sum(flows)::bigint
+                    FROM flow_records WHERE time >= %s AND time <= %s
+                    GROUP BY 1, 2
+                    """,
+                    """
+                    INSERT INTO flow_destinations_5m (bucket, dst_ip, bytes, packets, flows)
+                    SELECT time_bucket(INTERVAL '5 minutes', time), dst_ip,
+                           sum(bytes)::bigint, sum(packets)::bigint,
+                           sum(flows)::bigint
+                    FROM flow_records WHERE time >= %s AND time <= %s
+                    GROUP BY 1, 2
+                    """,
+                    """
+                    INSERT INTO flow_ports_5m (
+                        bucket, protocol, service, dst_port, bytes, packets, flows
+                    )
+                    SELECT time_bucket(INTERVAL '5 minutes', time), protocol,
+                           flow_service_name(protocol, src_port, dst_port),
+                           COALESCE(dst_port, -1),
+                           sum(bytes)::bigint, sum(packets)::bigint,
+                           sum(flows)::bigint
+                    FROM flow_records WHERE time >= %s AND time <= %s
+                    GROUP BY 1, 2, 3, 4
+                    """,
+                    """
+                    INSERT INTO flow_pairs_5m (
+                        bucket, exporter_ip, protocol, service, src_ip, dst_ip,
+                        bytes, packets, flows
+                    )
+                    SELECT time_bucket(INTERVAL '5 minutes', time), exporter_ip,
+                           protocol,
+                           flow_service_name(protocol, src_port, dst_port),
+                           src_ip, dst_ip,
+                           sum(bytes)::bigint, sum(packets)::bigint,
+                           sum(flows)::bigint
+                    FROM flow_records WHERE time >= %s AND time <= %s
+                    GROUP BY 1, 2, 3, 4, 5, 6
+                    """,
+                )
+                for statement in backfill_sql:
+                    await conn.execute(statement, (start, utc))
+                dirty_start = _bucket_hour(start)
+                dirty_end = _bucket_hour(utc)
+                await conn.execute(
+                    """
+                    INSERT INTO flow_rollup_dirty (bucket, changed_at)
+                    SELECT hour_bucket, clock_timestamp()
+                    FROM generate_series(%s::timestamptz, %s::timestamptz,
+                                         INTERVAL '1 hour') AS t(hour_bucket)
+                    ON CONFLICT (bucket) DO UPDATE
+                    SET changed_at = EXCLUDED.changed_at
+                    """,
+                    (dirty_start, dirty_end),
+                )
 
     # --- Аналитика для встроенной веб-панели ---
 
@@ -982,34 +1482,90 @@ class Repository:
     ) -> dict[str, int]:
         if until is None:
             until = datetime.now(timezone.utc)
-        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
         async with self._connection() as conn:
+            if _has_flow_filters(src_ip, dst_ip, service):
+                table = _flow_dimension_table("pairs", since, until)
+                where, params = _flow_conditions(
+                    since, until, src_ip, dst_ip, service, table
+                )
+                cursor = await conn.execute(
+                    f"""
+                    SELECT
+                        COALESCE(sum(bytes), 0)::bigint,
+                        COALESCE(sum(packets), 0)::bigint,
+                        COALESCE(sum(flows), 0)::bigint,
+                        count(DISTINCT src_ip),
+                        count(DISTINCT dst_ip),
+                        count(DISTINCT protocol),
+                        count(DISTINCT exporter_ip)
+                    FROM {table}
+                    WHERE {where}
+                    """,
+                    params,
+                )
+                row = await cursor.fetchone()
+                assert row is not None
+                return {
+                    "bytes": int(row[0]),
+                    "packets": int(row[1]),
+                    "flows": int(row[2]),
+                    "sources": int(row[3]),
+                    "destinations": int(row[4]),
+                    "protocols": int(row[5]),
+                    "exporters": int(row[6]),
+                }
+
+            stats_table = _flow_stats_table(since, until)
+            where, params = _flow_conditions(
+                since, until, None, None, None, stats_table
+            )
             cursor = await conn.execute(
                 f"""
                 SELECT
                     COALESCE(sum(bytes), 0)::bigint,
                     COALESCE(sum(packets), 0)::bigint,
                     COALESCE(sum(flows), 0)::bigint,
-                    count(DISTINCT src_ip),
-                    count(DISTINCT dst_ip),
                     count(DISTINCT protocol),
                     count(DISTINCT exporter_ip)
-                FROM flow_records
+                FROM {stats_table}
                 WHERE {where}
                 """,
                 params,
             )
             row = await cursor.fetchone()
-        assert row is not None
-        return {
-            "bytes": int(row[0]),
-            "packets": int(row[1]),
-            "flows": int(row[2]),
-            "sources": int(row[3]),
-            "destinations": int(row[4]),
-            "protocols": int(row[5]),
-            "exporters": int(row[6]),
-        }
+            assert row is not None
+
+            sources_table = _flow_dimension_table("sources", since, until)
+            sources_where, sources_params = _flow_conditions(
+                since, until, None, None, None, sources_table
+            )
+            destinations_table = _flow_dimension_table(
+                "destinations", since, until
+            )
+            destinations_where, destinations_params = _flow_conditions(
+                since, until, None, None, None, destinations_table
+            )
+            cursor = await conn.execute(
+                f"""
+                SELECT
+                    (SELECT count(DISTINCT src_ip) FROM {sources_table}
+                     WHERE {sources_where}),
+                    (SELECT count(DISTINCT dst_ip) FROM {destinations_table}
+                     WHERE {destinations_where})
+                """,
+                [*sources_params, *destinations_params],
+            )
+            counts = await cursor.fetchone()
+            assert counts is not None
+            return {
+                "bytes": int(row[0]),
+                "packets": int(row[1]),
+                "flows": int(row[2]),
+                "sources": int(counts[0]),
+                "destinations": int(counts[1]),
+                "protocols": int(row[3]),
+                "exporters": int(row[4]),
+            }
 
     async def get_flow_timeseries(
         self,
@@ -1023,18 +1579,28 @@ class Repository:
     ) -> list[dict[str, Any]]:
         if until is None:
             until = datetime.now(timezone.utc)
-        # bucket_seconds формируется маршрутом из фиксированного набора значений.
-        interval = f"{int(bucket_seconds)} seconds"
-        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
+        if _has_ip_filters(src_ip, dst_ip):
+            table = _flow_dimension_table("pairs", since, until)
+        else:
+            table = _flow_stats_table(since, until)
+        # Не дробим часовые/суточные агрегаты в более мелкие корзины — иначе
+        # объём часа попал бы в одну 5-минутную точку с ложным пиком.
+        effective_seconds = max(
+            int(bucket_seconds), _flow_table_granularity(table)
+        )
+        interval = f"{effective_seconds} seconds"
+        where, params = _flow_conditions(
+            since, until, src_ip, dst_ip, service, table
+        )
         async with self._connection() as conn:
             cursor = await conn.execute(
                 f"""
                 SELECT
-                    time_bucket(INTERVAL '{interval}', time) AS bucket,
+                    time_bucket(INTERVAL '{interval}', bucket) AS bucket,
                     protocol,
                     sum(bytes)::bigint,
                     sum(packets)::bigint
-                FROM flow_records
+                FROM {table}
                 WHERE {where}
                 GROUP BY bucket, protocol
                 ORDER BY bucket, protocol
@@ -1063,7 +1629,13 @@ class Repository:
     ) -> list[dict[str, Any]]:
         if until is None:
             until = datetime.now(timezone.utc)
-        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
+        if _has_ip_filters(src_ip, dst_ip):
+            table = _flow_dimension_table("pairs", since, until)
+        else:
+            table = _flow_stats_table(since, until)
+        where, params = _flow_conditions(
+            since, until, src_ip, dst_ip, service, table
+        )
         async with self._connection() as conn:
             cursor = await conn.execute(
                 f"""
@@ -1072,10 +1644,8 @@ class Repository:
                     flow_protocol_name(protocol),
                     sum(bytes)::bigint,
                     sum(packets)::bigint,
-                    sum(flows)::bigint,
-                    count(DISTINCT src_ip),
-                    count(DISTINCT dst_ip)
-                FROM flow_records
+                    sum(flows)::bigint
+                FROM {table}
                 WHERE {where}
                 GROUP BY protocol
                 ORDER BY sum(bytes) DESC, protocol
@@ -1090,8 +1660,6 @@ class Repository:
                 "bytes": int(row[2]),
                 "packets": int(row[3]),
                 "flows": int(row[4]),
-                "sources": int(row[5]),
-                "destinations": int(row[6]),
             }
             for row in rows
         ]
@@ -1108,21 +1676,25 @@ class Repository:
     ) -> list[dict[str, Any]]:
         if until is None:
             until = datetime.now(timezone.utc)
-        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
+        if _has_ip_filters(src_ip, dst_ip):
+            table = _flow_dimension_table("pairs", since, until)
+        else:
+            table = _flow_stats_table(since, until)
+        where, params = _flow_conditions(
+            since, until, src_ip, dst_ip, service, table
+        )
         async with self._connection() as conn:
             cursor = await conn.execute(
                 f"""
                 SELECT
-                    flow_service_name(protocol, src_port, dst_port),
+                    service,
                     sum(bytes)::bigint,
                     sum(packets)::bigint,
-                    sum(flows)::bigint,
-                    count(DISTINCT src_ip),
-                    count(DISTINCT dst_ip)
-                FROM flow_records
+                    sum(flows)::bigint
+                FROM {table}
                 WHERE {where}
-                GROUP BY flow_service_name(protocol, src_port, dst_port)
-                ORDER BY sum(bytes) DESC, 1
+                GROUP BY service
+                ORDER BY sum(bytes) DESC, service
                 LIMIT %s
                 """,
                 [*params, limit],
@@ -1134,8 +1706,6 @@ class Repository:
                 "bytes": int(row[1]),
                 "packets": int(row[2]),
                 "flows": int(row[3]),
-                "sources": int(row[4]),
-                "destinations": int(row[5]),
             }
             for row in rows
         ]
@@ -1148,16 +1718,18 @@ class Repository:
     ) -> list[str]:
         if until is None:
             until = datetime.now(timezone.utc)
+        table = _flow_stats_table(since, until)
+        where, params = _flow_conditions(since, until, None, None, None, table)
         async with self._connection() as conn:
             cursor = await conn.execute(
-                """
-                SELECT DISTINCT flow_service_name(protocol, src_port, dst_port) AS service
-                FROM flow_records
-                WHERE time >= %s AND time <= %s
+                f"""
+                SELECT DISTINCT service
+                FROM {table}
+                WHERE {where}
                 ORDER BY service
                 LIMIT 200
                 """,
-                (since, until),
+                params,
             )
             rows = await cursor.fetchall()
         return [str(row[0]) for row in rows if row[0]]
@@ -1174,14 +1746,23 @@ class Repository:
     ) -> list[dict[str, Any]]:
         if until is None:
             until = datetime.now(timezone.utc)
-        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
+        if _has_flow_filters(src_ip, dst_ip, service):
+            table = _flow_dimension_table("pairs", since, until)
+            where, params = _flow_conditions(
+                since, until, src_ip, dst_ip, service, table
+            )
+        else:
+            table = _flow_dimension_table("sources", since, until)
+            where, params = _flow_conditions(
+                since, until, None, None, None, table
+            )
         async with self._connection() as conn:
             cursor = await conn.execute(
                 f"""
                 SELECT
                     host(src_ip), sum(bytes)::bigint, sum(packets)::bigint,
-                    sum(flows)::bigint, count(DISTINCT dst_ip)
-                FROM flow_records
+                    sum(flows)::bigint
+                FROM {table}
                 WHERE {where}
                 GROUP BY src_ip
                 ORDER BY sum(bytes) DESC, host(src_ip)
@@ -1196,7 +1777,6 @@ class Repository:
                 "bytes": int(row[1]),
                 "packets": int(row[2]),
                 "flows": int(row[3]),
-                "destinations": int(row[4]),
             }
             for row in rows
         ]
@@ -1213,14 +1793,23 @@ class Repository:
     ) -> list[dict[str, Any]]:
         if until is None:
             until = datetime.now(timezone.utc)
-        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
+        if _has_flow_filters(src_ip, dst_ip, service):
+            table = _flow_dimension_table("pairs", since, until)
+            where, params = _flow_conditions(
+                since, until, src_ip, dst_ip, service, table
+            )
+        else:
+            table = _flow_dimension_table("destinations", since, until)
+            where, params = _flow_conditions(
+                since, until, None, None, None, table
+            )
         async with self._connection() as conn:
             cursor = await conn.execute(
                 f"""
                 SELECT
                     host(dst_ip), sum(bytes)::bigint, sum(packets)::bigint,
-                    sum(flows)::bigint, count(DISTINCT src_ip)
-                FROM flow_records
+                    sum(flows)::bigint
+                FROM {table}
                 WHERE {where}
                 GROUP BY dst_ip
                 ORDER BY sum(bytes) DESC, host(dst_ip)
@@ -1235,7 +1824,6 @@ class Repository:
                 "bytes": int(row[1]),
                 "packets": int(row[2]),
                 "flows": int(row[3]),
-                "sources": int(row[4]),
             }
             for row in rows
         ]
@@ -1252,21 +1840,21 @@ class Repository:
     ) -> list[dict[str, Any]]:
         if until is None:
             until = datetime.now(timezone.utc)
-        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
+        table = _flow_dimension_table("pairs", since, until)
+        where, params = _flow_conditions(
+            since, until, src_ip, dst_ip, service, table
+        )
         async with self._connection() as conn:
             cursor = await conn.execute(
                 f"""
                 SELECT
                     host(src_ip), host(dst_ip), protocol,
                     flow_protocol_name(protocol),
-                    flow_service_name(protocol, src_port, dst_port),
-                    src_port, dst_port,
+                    service,
                     sum(bytes)::bigint, sum(packets)::bigint, sum(flows)::bigint
-                FROM flow_records
+                FROM {table}
                 WHERE {where}
-                GROUP BY
-                    src_ip, dst_ip, protocol, src_port, dst_port,
-                    flow_service_name(protocol, src_port, dst_port)
+                GROUP BY src_ip, dst_ip, protocol, service
                 ORDER BY sum(bytes) DESC
                 LIMIT %s
                 """,
@@ -1280,11 +1868,9 @@ class Repository:
                 "protocol": int(row[2]),
                 "protocol_name": row[3],
                 "service": row[4],
-                "src_port": row[5],
-                "dst_port": row[6],
-                "bytes": int(row[7]),
-                "packets": int(row[8]),
-                "flows": int(row[9]),
+                "bytes": int(row[5]),
+                "packets": int(row[6]),
+                "flows": int(row[7]),
             }
             for row in rows
         ]
@@ -1301,33 +1887,56 @@ class Repository:
     ) -> list[dict[str, Any]]:
         if until is None:
             until = datetime.now(timezone.utc)
-        where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
         async with self._connection() as conn:
-            cursor = await conn.execute(
-                f"""
-                SELECT
-                    dst_port, protocol, flow_protocol_name(protocol),
-                    flow_service_name(protocol, src_port, dst_port),
-                    sum(bytes)::bigint, sum(packets)::bigint,
-                    count(DISTINCT src_ip)
-                FROM flow_records
-                WHERE {where}
-                GROUP BY dst_port, protocol, flow_service_name(protocol, src_port, dst_port)
-                ORDER BY sum(bytes) DESC
-                LIMIT %s
-                """,
-                [*params, limit],
-            )
+            if _has_ip_filters(src_ip, dst_ip):
+                # В агрегате портов нет IP; для поиска по IP используем сырые
+                # записи (точный IP идёт по индексу src_ip/dst_ip).
+                where, params = _raw_flow_conditions(
+                    since, until, src_ip, dst_ip, service
+                )
+                cursor = await conn.execute(
+                    f"""
+                    SELECT
+                        dst_port, protocol, flow_protocol_name(protocol),
+                        flow_service_name(protocol, src_port, dst_port),
+                        sum(bytes)::bigint, sum(packets)::bigint
+                    FROM flow_records
+                    WHERE {where}
+                    GROUP BY dst_port, protocol,
+                        flow_service_name(protocol, src_port, dst_port)
+                    ORDER BY sum(bytes) DESC
+                    LIMIT %s
+                    """,
+                    [*params, limit],
+                )
+            else:
+                table = _flow_dimension_table("ports", since, until)
+                where, params = _flow_conditions(
+                    since, until, None, None, service, table
+                )
+                cursor = await conn.execute(
+                    f"""
+                    SELECT
+                        dst_port, protocol, flow_protocol_name(protocol),
+                        service,
+                        sum(bytes)::bigint, sum(packets)::bigint
+                    FROM {table}
+                    WHERE {where}
+                    GROUP BY dst_port, protocol, service
+                    ORDER BY sum(bytes) DESC
+                    LIMIT %s
+                    """,
+                    [*params, limit],
+                )
             rows = await cursor.fetchall()
         return [
             {
-                "dst_port": row[0],
+                "dst_port": None if row[0] == -1 else row[0],
                 "protocol": int(row[1]),
                 "protocol_name": row[2],
                 "service": row[3],
                 "bytes": int(row[4]),
                 "packets": int(row[5]),
-                "sources": int(row[6]),
             }
             for row in rows
         ]

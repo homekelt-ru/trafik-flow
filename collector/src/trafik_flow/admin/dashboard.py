@@ -81,12 +81,30 @@ def period_options(active: str) -> list[dict[str, object]]:
     ]
 
 
-def _flow_bucket_seconds(period_seconds: int) -> int:
-    if period_seconds <= 3600:
-        return 60
+def _flow_bucket_seconds(period_seconds: int, ip_filters: bool = False) -> int:
+    """Разрешение графика должно совпадать с гранулярностью источника.
+
+    Без IP-фильтров график читает flow_stats_5m (до 36 ч) или flow_stats_1h.
+    С IP-фильтром источник — pairs_5m/1h/1d, поэтому и шаг графика
+    увеличивается до 1 часа/1 суток, иначе часовой объём дал бы ложный пик
+    в одной 5-минутной точке.
+    """
+    if ip_filters:
+        if period_seconds <= 3600:
+            return 300
+        if period_seconds <= 36 * 3600:
+            return 3600
+        return 86400
     if period_seconds <= 86400:
         return 300
     return 3600
+
+
+def _floor_utc(value: datetime, step_seconds: int) -> datetime:
+    timestamp = int(value.timestamp())
+    return datetime.fromtimestamp(
+        timestamp - timestamp % step_seconds, tz=timezone.utc
+    )
 
 
 def _time_buckets(since: datetime, until: datetime, bucket_seconds: int) -> list[datetime]:
@@ -124,13 +142,22 @@ async def build_flow_context(
 ) -> dict[str, Any]:
     period, period_label, seconds = parse_period(period_raw)
     now = datetime.now(timezone.utc)
-    since = now - timedelta(seconds=seconds)
-    bucket_seconds = _flow_bucket_seconds(seconds)
     filters = {
         "src_ip": _clean_ip_filter(src_ip),
         "dst_ip": _clean_ip_filter(dst_ip),
         "service": _clean_filter_text(service, 128),
     }
+    has_ip_filters = bool(filters["src_ip"] or filters["dst_ip"])
+    bucket_seconds = _flow_bucket_seconds(seconds, has_ip_filters)
+    # Все панели должны читать один и тот же интервал: выравниваем левую
+    # границу по гранулярности самых крупных таблиц периода.
+    if seconds <= 3600:
+        align_seconds = 300
+    elif seconds <= 36 * 3600:
+        align_seconds = 3600
+    else:
+        align_seconds = 86400
+    since = _floor_utc(now - timedelta(seconds=seconds), align_seconds)
     filter_kwargs = {
         "src_ip": filters["src_ip"] or None,
         "dst_ip": filters["dst_ip"] or None,
@@ -343,7 +370,6 @@ async def build_flow_context(
             **row,
             "bytes_text": format_bytes(row["bytes"]),
             "packets_text": format_number(row["packets"]),
-            "sources_text": format_number(row["sources"]),
         }
         for row in ports
     ]

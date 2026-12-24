@@ -21,7 +21,28 @@ from .snmp import PysnmpBackend
 logger = logging.getLogger(__name__)
 
 
-async def _run_forever(collector: TrafficCollector, receiver: FlowReceiver) -> None:
+async def _rollup_loop(repository: Repository, stop: asyncio.Event) -> None:
+    """Фоновая сборка часовых/суточных агрегатов дашборда из 5m-таблиц."""
+    while not stop.is_set():
+        try:
+            await repository.refresh_flow_rollups()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Не удалось обновить агрегаты потоков: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=15.0)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _run_forever(
+    collector: TrafficCollector, receiver: FlowReceiver, repository: Repository
+) -> None:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -36,6 +57,8 @@ async def _run_forever(collector: TrafficCollector, receiver: FlowReceiver) -> N
 
     snmp_task = asyncio.create_task(collector.run_forever(stop))
     flow_task = asyncio.create_task(receiver.run(stop))
+    rollup_task = asyncio.create_task(_rollup_loop(repository, stop))
+    tasks = (snmp_task, flow_task, rollup_task)
     try:
         done, _ = await asyncio.wait(
             {snmp_task, flow_task}, return_when=asyncio.FIRST_COMPLETED
@@ -47,7 +70,9 @@ async def _run_forever(collector: TrafficCollector, receiver: FlowReceiver) -> N
                 failure = exc
                 break
         stop.set()
-        results = await asyncio.gather(snmp_task, flow_task, return_exceptions=True)
+        if not rollup_task.done():
+            rollup_task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
         if failure is not None:
             raise failure
         for result in results:
@@ -57,10 +82,10 @@ async def _run_forever(collector: TrafficCollector, receiver: FlowReceiver) -> N
                 raise result
     finally:
         stop.set()
-        for task in (snmp_task, flow_task):
+        for task in tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(snmp_task, flow_task, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _run(
@@ -81,8 +106,18 @@ async def _run(
         if once:
             await collector.run_once()
             return
+        try:
+            await repository.rebuild_recent_flow_rollups()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Не удалось пересобрать свежие агрегаты потоков при старте: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
         receiver = FlowReceiver(flow_settings or FlowSettings(), repository)
-        await _run_forever(collector, receiver)
+        await _run_forever(collector, receiver, repository)
     finally:
         await repository.close()
 

@@ -40,6 +40,85 @@ def protocol_name(protocol: int) -> str:
     return PROTOCOL_NAMES.get(protocol, f"proto-{protocol}")
 
 
+def flow_service_name(
+    protocol: int, src_port: int | None, dst_port: int | None
+) -> str:
+    """Классификация службы — Python-копия SQL-функции flow_service_name()."""
+    if protocol in (6, 17) and (
+        dst_port in (5060, 5061) or src_port in (5060, 5061)
+    ):
+        return "SIP"
+    if protocol == 6 and (
+        dst_port in (443, 8443) or src_port in (443, 8443)
+    ):
+        return "HTTPS"
+    if protocol == 17 and (dst_port == 443 or src_port == 443):
+        return "HTTPS"
+    if protocol == 6 and (
+        dst_port in (25, 465, 587) or src_port in (25, 465, 587)
+    ):
+        return "SMTP"
+    if protocol == 6 and (
+        dst_port in (143, 993) or src_port in (143, 993)
+    ):
+        return "IMAP"
+    if protocol == 6 and (
+        dst_port in (110, 995) or src_port in (110, 995)
+    ):
+        return "POP3"
+    if protocol == 6 and (dst_port in (80, 8080) or src_port in (80, 8080)):
+        return "HTTP"
+    if protocol in (6, 17) and (
+        dst_port in (53, 853) or src_port in (53, 853)
+    ):
+        return "DNS"
+    if protocol == 6 and (dst_port == 22 or src_port == 22):
+        return "SSH"
+    if protocol in (6, 17) and (dst_port == 3389 or src_port == 3389):
+        return "RDP"
+    if protocol == 17 and (dst_port == 123 or src_port == 123):
+        return "NTP"
+    if protocol == 17 and (
+        dst_port in (161, 162) or src_port in (161, 162)
+    ):
+        return "SNMP"
+    if protocol == 17 and (dst_port in (67, 68) or src_port in (67, 68)):
+        return "DHCP"
+    if protocol == 6 and (dst_port == 179 or src_port == 179):
+        return "BGP"
+    if protocol == 6 and (dst_port == 445 or src_port == 445):
+        return "SMB"
+    if protocol == 6 and (dst_port == 23 or src_port == 23):
+        return "Telnet"
+    if protocol == 6 and (dst_port in (20, 21) or src_port in (20, 21)):
+        return "FTP"
+    if protocol == 17 and (
+        dst_port in (500, 4500) or src_port in (500, 4500)
+    ):
+        return "IPsec"
+    if protocol == 17 and (dst_port == 1194 or src_port == 1194):
+        return "OpenVPN"
+    if protocol == 17 and (dst_port == 51820 or src_port == 51820):
+        return "WireGuard"
+    if protocol == 6 and (dst_port == 3306 or src_port == 3306):
+        return "MySQL"
+    if protocol == 6 and (dst_port == 5432 or src_port == 5432):
+        return "PostgreSQL"
+    if protocol == 6 and (dst_port == 6379 or src_port == 6379):
+        return "Redis"
+    if protocol == 6:
+        return "Другое (TCP)"
+    if protocol == 17:
+        return "Другое (UDP)"
+    if protocol == 1:
+        return "ICMP"
+    if protocol == 58:
+        return "ICMPv6"
+    if protocol == 47:
+        return "GRE"
+    return protocol_name(protocol)
+
+
 class FlowParseError(Exception):
     """Датаграмма NetFlow/IPFIX не может быть разобрана."""
 

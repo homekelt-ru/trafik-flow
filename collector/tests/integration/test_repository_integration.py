@@ -45,7 +45,11 @@ from trafik_flow.device_store import (
     stored_to_config,
 )
 from trafik_flow.flow_receiver import FlowReceiver
-from trafik_flow.flows import FlowExporterDelta, FlowRecord
+from trafik_flow.flows import (
+    FlowExporterDelta,
+    FlowRecord,
+    flow_service_name as python_service_name,
+)
 from trafik_flow.models import FetchResult, InterfaceSnapshot, Sample
 from trafik_flow.policies import apply_policies
 from trafik_flow.repository import Repository
@@ -142,6 +146,23 @@ def clean_tables() -> None:
             "TRUNCATE TABLE devices, collector_heartbeat, app_settings, "
             "flow_records, flow_exporters RESTART IDENTITY CASCADE"
         )
+        conn.execute("TRUNCATE TABLE flow_rollup_dirty")
+        conn.execute(
+            "TRUNCATE TABLE flow_stats_5m, flow_sources_5m, "
+            "flow_destinations_5m, flow_ports_5m, flow_pairs_5m"
+        )
+        for view in (
+            "flow_stats_1h",
+            "flow_sources_1h",
+            "flow_sources_1d",
+            "flow_destinations_1h",
+            "flow_destinations_1d",
+            "flow_ports_1h",
+            "flow_ports_1d",
+            "flow_pairs_1h",
+            "flow_pairs_1d",
+        ):
+            conn.execute(f"TRUNCATE TABLE {view}")
 
 
 async def test_device_crud_encrypts_secrets_and_hides_disabled() -> None:
@@ -829,7 +850,6 @@ async def test_flow_records_exporters_and_analytics_queries() -> None:
         "bytes": 1500,
         "packets": 15,
         "flows": 3,
-        "destinations": 1,
     }
     destinations = await repo.get_top_flow_destinations(since, until=until)
     assert destinations[0]["ip"] == "10.0.0.2"
@@ -839,7 +859,6 @@ async def test_flow_records_exporters_and_analytics_queries() -> None:
     assert conversations[0]["dst_ip"] == "10.0.0.2"
     assert conversations[0]["protocol_name"] == "TCP"
     assert conversations[0]["service"] == "HTTPS"
-    assert conversations[0]["dst_port"] == 443
     assert conversations[0]["bytes"] == 1500
     filtered_conversations = await repo.get_top_flow_conversations(
         since, until=until, service="SMTP"
@@ -970,6 +989,135 @@ async def test_pooled_repository_reuses_connections_and_closes() -> None:
     finally:
         await repo.close()
     assert repo._pool is None
+
+
+async def test_flow_rollup_refresh_and_live_views() -> None:
+    repo = _repo()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+
+    def flow(ts: datetime, size: int, src: str, dst: str, exporter: str = "192.0.2.1") -> FlowRecord:
+        return FlowRecord(
+            timestamp=ts,
+            exporter=exporter,
+            exporter_id=1,
+            src_ip=src,
+            dst_ip=dst,
+            protocol=6,
+            src_port=12345,
+            dst_port=443,
+            bytes=size,
+            packets=5,
+            flows=1,
+        )
+
+    # Текущая открытая 5m-корзина видна через live-вью сразу.
+    await repo.save_flow_batch([flow(now, 100, "10.0.0.5", "10.0.0.6")], [])
+    live_sources = await repo.get_top_flow_sources(
+        now - timedelta(hours=3), 15, until=now
+    )
+    assert any(
+        row["ip"] == "10.0.0.5" and row["bytes"] == 100 for row in live_sources
+    )
+
+    # Закрытый час и вчерашние сутки: проверяем перенос в 1h/1d и late-repair.
+    closed_hour = (now - timedelta(hours=2)).replace(
+        minute=0, second=0, microsecond=0
+    )
+    closed_ts = closed_hour + timedelta(minutes=10)
+    yesterday = (now - timedelta(days=1)).replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+    await repo.save_flow_batch(
+        [
+            flow(closed_ts, 1024, "10.0.0.1", "10.0.0.2"),
+            flow(yesterday, 512, "10.0.0.77", "10.0.0.88", "192.0.2.7"),
+        ],
+        [],
+    )
+    # Параллельные refresh сериализуются advisory lock и не задваивают суммы.
+    await asyncio.gather(repo.refresh_flow_rollups(), repo.refresh_flow_rollups())
+    summary = await repo.get_flow_summary(now - timedelta(days=7), until=now)
+    assert summary["bytes"] == 100 + 1024 + 512
+    assert summary["exporters"] == 2
+    filtered = await repo.get_flow_summary(
+        now - timedelta(days=7), until=now, src_ip="10.0.0.77"
+    )
+    assert filtered["bytes"] == 512
+    assert filtered["exporters"] == 1
+
+    # Опоздавший поток в уже перенесённый час подхватывается очередью dirty.
+    await repo.save_flow_batch(
+        [flow(closed_ts + timedelta(seconds=5), 256, "10.0.0.1", "10.0.0.2")], []
+    )
+    await repo.refresh_flow_rollups()
+    await repo.refresh_flow_rollups()
+    assert (
+        await repo.get_flow_summary(now - timedelta(days=7), until=now)
+    )["bytes"] == 100 + 1024 + 256 + 512
+
+    with _connect() as conn:
+        hourly_rows = conn.execute(
+            "SELECT count(*) FROM flow_stats_1h WHERE bucket = %s",
+            (closed_hour,),
+        ).fetchone()[0]
+        daily_rows = conn.execute(
+            "SELECT count(*) FROM flow_sources_1d WHERE bucket = %s",
+            ((now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0),),
+        ).fetchone()[0]
+    assert hourly_rows >= 1
+    assert daily_rows >= 1
+
+    # Потеря состояния восстанавливается из 5m без двойного учёта.
+    with _connect(autocommit=True) as conn:
+        conn.execute("DELETE FROM flow_rollup_state")
+    await repo.refresh_flow_rollups()
+    recovered = await repo.get_flow_summary(
+        now - timedelta(days=7), until=now
+    )
+    assert recovered["bytes"] == 1892
+    assert (
+        await repo.get_flow_summary(now - timedelta(hours=3), until=now)
+    )["bytes"] == 100 + 1024 + 256
+
+    # Startup-repair пересобирает свежие 5m из raw без двойного учёта.
+    await repo.rebuild_recent_flow_rollups(minutes=60)
+    await repo.refresh_flow_rollups()
+    assert (
+        await repo.get_flow_summary(now - timedelta(days=7), until=now)
+    )["bytes"] == 1892
+
+
+async def test_python_service_classification_matches_sql() -> None:
+    cases = [
+        (6, 12345, 443),
+        (17, 53000, 53),
+        (6, 443, 50000),
+        (17, 5060, 5060),
+        (6, 40000, 587),
+        (6, 50000, 993),
+        (6, 40000, 8080),
+        (6, 1, 22),
+        (17, 40000, 123),
+        (6, 40000, 445),
+        (6, 40000, 3306),
+        (6, 40000, 5432),
+        (6, 40000, 6379),
+        (6, 40000, 65000),
+        (17, 40000, 65000),
+        (1, None, None),
+        (58, None, None),
+        (47, None, None),
+        (2, None, None),
+        (50, None, None),
+        (99, 1234, 5678),
+    ]
+    with _connect() as conn:
+        for protocol, src_port, dst_port in cases:
+            sql_value = conn.execute(
+                "SELECT flow_service_name(%s, %s, %s)",
+                (protocol, src_port, dst_port),
+            ).fetchone()[0]
+            assert python_service_name(protocol, src_port, dst_port) == sql_value
 
 
 async def test_flow_functions_allow_parallel_queries_and_indexes_cleaned() -> None:
@@ -1288,8 +1436,18 @@ async def test_hourly_continuous_aggregate_and_retention_policies() -> None:
         ).fetchall()
     retention = sorted(row[1] for row in jobs if row[0] == "policy_retention")
     compression = sorted(row[2] for row in jobs if row[0] == "policy_compression")
-    assert retention == ["14 days", "21 days", "365 days"]
+    expected_retention = sorted(
+        ["14 days", "365 days"] + ["21 days"] * 6 + ["7 days"] * 9
+    )
+    assert retention == expected_retention
     assert compression == ["3 days", "3 days"]
+    with _connect() as conn:
+        refresh_jobs = conn.execute(
+            "SELECT COUNT(*) FROM timescaledb_information.jobs "
+            "WHERE proc_name = 'policy_refresh_continuous_aggregate'"
+        ).fetchone()
+    # Остаётся только штатный refresh samples_hourly.
+    assert refresh_jobs == (1,)
     await apply_policies(SETTINGS, RetentionSettings())
 
 

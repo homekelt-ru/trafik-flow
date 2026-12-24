@@ -114,7 +114,7 @@
     <div class="table-wrap">
       <table class="data-table data-table--compact">
         <thead>
-          <tr><th>Служба</th><th>Объём</th><th>Доля</th><th>Пакетов</th><th>Источников</th><th>Назначений</th></tr>
+          <tr><th>Служба</th><th>Объём</th><th>Доля</th><th>Пакетов</th></tr>
         </thead>
         <tbody>
           {% for row in service_rows %}
@@ -123,8 +123,6 @@
             <td class="mono">{{ row.bytes_text }}</td>
             <td class="mono">{{ row.share_pct|format_percent }}</td>
             <td class="mono">{{ row.packets_text }}</td>
-            <td class="mono">{{ row.sources }}</td>
-            <td class="mono">{{ row.destinations }}</td>
           </tr>
           {% endfor %}
         </tbody>
@@ -155,7 +153,7 @@
     <div class="table-wrap">
       <table class="data-table data-table--compact">
         <thead>
-          <tr><th>Протокол</th><th>Объём</th><th>Доля</th><th>Пакетов</th><th>Источников</th><th>Назначений</th></tr>
+          <tr><th>Протокол</th><th>Объём</th><th>Доля</th><th>Пакетов</th></tr>
         </thead>
         <tbody>
           {% for row in protocol_rows %}
@@ -164,8 +162,6 @@
             <td class="mono">{{ row.bytes_text }}</td>
             <td class="mono">{{ row.share_pct|format_percent }}</td>
             <td class="mono">{{ row.packets_text }}</td>
-            <td class="mono">{{ row.sources }}</td>
-            <td class="mono">{{ row.destinations }}</td>
           </tr>
           {% endfor %}
         </tbody>
@@ -184,7 +180,7 @@
     <div class="table-wrap">
       <table class="data-table data-table--compact">
         <thead>
-          <tr><th>Порт</th><th>Служба</th><th>Протокол</th><th>Объём</th><th>Пакетов</th><th>Источников</th></tr>
+          <tr><th>Порт</th><th>Служба</th><th>Протокол</th><th>Объём</th><th>Пакетов</th></tr>
         </thead>
         <tbody>
           {% for row in port_rows %}
@@ -194,7 +190,6 @@
             <td>{{ row.protocol_name }}</td>
             <td class="mono">{{ row.bytes_text }}</td>
             <td class="mono">{{ row.packets_text }}</td>
-            <td class="mono">{{ row.sources_text }}</td>
           </tr>
           {% endfor %}
         </tbody>
@@ -214,14 +209,13 @@
     <div class="chart-box">{{ source_chart }}</div>
     <div class="table-wrap">
       <table class="data-table data-table--compact">
-        <thead><tr><th>Источник</th><th>Объём</th><th>Пакетов</th><th>Назначений</th></tr></thead>
+        <thead><tr><th>Источник</th><th>Объём</th><th>Пакетов</th></tr></thead>
         <tbody>
           {% for row in source_rows %}
           <tr>
             <td class="mono"><strong>{{ row.ip }}</strong></td>
             <td class="mono">{{ row.bytes_text }}</td>
             <td class="mono">{{ row.packets_text }}</td>
-            <td class="mono">{{ row.destinations }}</td>
           </tr>
           {% endfor %}
         </tbody>
@@ -239,14 +233,13 @@
     <div class="chart-box">{{ destination_chart }}</div>
     <div class="table-wrap">
       <table class="data-table data-table--compact">
-        <thead><tr><th>Назначение</th><th>Объём</th><th>Пакетов</th><th>Источников</th></tr></thead>
+        <thead><tr><th>Назначение</th><th>Объём</th><th>Пакетов</th></tr></thead>
         <tbody>
           {% for row in destination_rows %}
           <tr>
             <td class="mono"><strong>{{ row.ip }}</strong></td>
             <td class="mono">{{ row.bytes_text }}</td>
             <td class="mono">{{ row.packets_text }}</td>
-            <td class="mono">{{ row.sources }}</td>
           </tr>
           {% endfor %}
         </tbody>
@@ -259,7 +252,7 @@
   <div class="panel__head">
     <div>
       <h2>Топ диалогов</h2>
-      <p>Крупнейшие пары «источник → назначение» с портами, службой и протоколом.</p>
+      <p>Крупнейшие пары «источник → назначение» со службой и протоколом.</p>
     </div>
   </div>
   <div class="table-wrap">
@@ -267,9 +260,7 @@
       <thead>
         <tr>
           <th>Источник</th>
-          <th>Порт</th>
           <th>Назначение</th>
-          <th>Порт</th>
           <th>Служба</th>
           <th>Протокол</th>
           <th>Объём</th>
@@ -281,9 +272,7 @@
         {% for row in conversation_rows %}
         <tr>
           <td class="mono">{{ row.src_ip }}</td>
-          <td class="mono">{{ row.src_port if row.src_port is not none else '—' }}</td>
           <td class="mono">{{ row.dst_ip }}</td>
-          <td class="mono">{{ row.dst_port if row.dst_port is not none else '—' }}</td>
           <td>{{ row.service }}</td>
           <td>{{ row.protocol_name }}</td>
           <td class="mono">{{ row.bytes_text }}</td>

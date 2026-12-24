@@ -78,6 +78,46 @@ async def apply_policies(settings: DatabaseSettings, retention: RetentionSetting
             (retention.compression_after_days,),
         )
 
+        # Предварительные агрегаты дашборда: 5m/1h нужны для периодов до
+        # 36 часов, 1d — для 7/30 дней. Обновляются коллектором без CAGG.
+        base_days = min(retention.flow_days, 7)
+        base_tables = (
+            "flow_stats_5m",
+            "flow_sources_5m",
+            "flow_sources_1h",
+            "flow_destinations_5m",
+            "flow_destinations_1h",
+            "flow_ports_5m",
+            "flow_ports_1h",
+            "flow_pairs_5m",
+            "flow_pairs_1h",
+        )
+        # Статистика по протоколам/службам очень компактна и нужна для
+        # графиков за 7/30 дней, поэтому храним её весь FLOW_RETENTION_DAYS.
+        daily_tables = (
+            "flow_stats_1h",
+            "flow_sources_1d",
+            "flow_destinations_1d",
+            "flow_ports_1d",
+            "flow_pairs_1d",
+        )
+        for table in base_tables:
+            await conn.execute(
+                f"SELECT remove_retention_policy('{table}', if_exists => TRUE)"
+            )
+            await conn.execute(
+                "SELECT add_retention_policy(%s, make_interval(days => %s), if_not_exists => TRUE)",
+                (table, base_days),
+            )
+        for table in daily_tables:
+            await conn.execute(
+                f"SELECT remove_retention_policy('{table}', if_exists => TRUE)"
+            )
+            await conn.execute(
+                "SELECT add_retention_policy(%s, make_interval(days => %s), if_not_exists => TRUE)",
+                (table, retention.flow_days),
+            )
+
         await conn.execute(_REMOVE_LEGACY_GRAFANA_ROLE)
 
 
