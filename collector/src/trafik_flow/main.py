@@ -73,15 +73,18 @@ async def _run(
     once: bool,
     flow_settings: FlowSettings | None = None,
 ) -> None:
-    await import_legacy_config(repository, config_path)
-    collector = TrafficCollector(
-        config=config, repository=repository, snmp=backend, cipher=cipher
-    )
-    if once:
-        await collector.run_once()
-        return
-    receiver = FlowReceiver(flow_settings or FlowSettings(), repository)
-    await _run_forever(collector, receiver)
+    try:
+        await import_legacy_config(repository, config_path)
+        collector = TrafficCollector(
+            config=config, repository=repository, snmp=backend, cipher=cipher
+        )
+        if once:
+            await collector.run_once()
+            return
+        receiver = FlowReceiver(flow_settings or FlowSettings(), repository)
+        await _run_forever(collector, receiver)
+    finally:
+        await repository.close()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -127,7 +130,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         asyncio.run(
             _run(
                 config=AppConfig(),
-                repository=Repository(database, cipher),
+                repository=Repository(database, cipher, pool_max_size=10),
                 cipher=cipher,
                 backend=backend,
                 config_path=args.config,

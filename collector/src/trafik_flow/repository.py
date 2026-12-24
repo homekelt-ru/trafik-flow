@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from psycopg import AsyncConnection, errors
+from psycopg_pool import AsyncConnectionPool
 
 from .config import DatabaseSettings, DeviceConfig
 from .crypto import SecretCipher
@@ -53,31 +56,31 @@ _DEVICE_WRITE_FIELDS = (
     "exclude_patterns",
 )
 
-_INSERT_SAMPLE = """
+_INSERT_SAMPLES = """
 INSERT INTO samples (
     time, interface_id, in_octets, out_octets, in_bps, out_bps,
     in_errors, out_errors, in_discards, out_discards,
     in_errors_delta, out_errors_delta, in_discards_delta, out_discards_delta,
     in_errors_ps, out_errors_ps, in_discards_ps, out_discards_ps,
     oper_status, utilization_in_pct, utilization_out_pct
-) VALUES (
-    %s, %s, %s, %s, %s, %s,
-    %s, %s, %s, %s,
-    %s, %s, %s, %s,
-    %s, %s, %s, %s,
-    %s, %s, %s
+)
+SELECT * FROM unnest(
+    %s::timestamptz[], %s::bigint[], %s::bigint[], %s::bigint[],
+    %s::double precision[], %s::double precision[],
+    %s::bigint[], %s::bigint[], %s::bigint[], %s::bigint[],
+    %s::bigint[], %s::bigint[], %s::bigint[], %s::bigint[],
+    %s::double precision[], %s::double precision[],
+    %s::double precision[], %s::double precision[],
+    %s::smallint[], %s::double precision[], %s::double precision[]
 )
 ON CONFLICT (time, interface_id) DO NOTHING
 """
 
-_INSERT_FLOW_RECORD = """
-INSERT INTO flow_records (
+_COPY_FLOW_RECORDS = """
+COPY flow_records (
     time, exporter_ip, exporter_id, src_ip, dst_ip, protocol,
     src_port, dst_port, input_if, output_if, direction, bytes, packets, flows
-) VALUES (
-    %s, %s::inet, %s, %s::inet, %s::inet, %s,
-    %s, %s, %s, %s, %s, %s, %s, %s
-)
+) FROM STDIN
 """
 
 _UPSERT_FLOW_EXPORTER = """
@@ -116,15 +119,22 @@ def _safe_filter_text(value: str | None, max_length: int) -> str:
     return value.strip()[:max_length]
 
 
-def _normalize_ip_filter(value: str | None) -> str:
+def _ip_filter_condition(column: str, value: str | None) -> tuple[str, str] | None:
     text = _safe_filter_text(value, 64)
     if not text:
-        return ""
+        return None
     try:
-        return str(ipaddress.ip_address(text))
+        address = ipaddress.ip_address(text)
     except ValueError:
         # Частичный адрес (например, 192.168.1.) ищем как подстроку.
-        return text
+        return f"host({column}) ILIKE %s", f"%{_escape_like(text)}%"
+    if getattr(address, "scope_id", None):
+        # IPv6 с идентификатором зоны (fe80::1%eth0) не является inet для
+        # PostgreSQL — ищем как подстроку, не отдавая его в ::inet.
+        return f"host({column}) ILIKE %s", f"%{_escape_like(text)}%"
+    # Полный IP сравниваем напрямую с inet: это быстрее ILIKE по host()
+    # и позволяет использовать индекс (src_ip/dst_ip, time DESC).
+    return f"{column} = %s::inet", str(address)
 
 
 def _flow_conditions(
@@ -136,14 +146,11 @@ def _flow_conditions(
 ) -> tuple[str, list[Any]]:
     clauses = ["time >= %s", "time <= %s"]
     params: list[Any] = [since, until]
-    normalized_src = _normalize_ip_filter(src_ip)
-    if normalized_src:
-        clauses.append("host(src_ip) ILIKE %s")
-        params.append(f"%{_escape_like(normalized_src)}%")
-    normalized_dst = _normalize_ip_filter(dst_ip)
-    if normalized_dst:
-        clauses.append("host(dst_ip) ILIKE %s")
-        params.append(f"%{_escape_like(normalized_dst)}%")
+    for column, value in (("src_ip", src_ip), ("dst_ip", dst_ip)):
+        condition = _ip_filter_condition(column, value)
+        if condition is not None:
+            clauses.append(condition[0])
+            params.append(condition[1])
     cleaned_service = _safe_filter_text(service, 128)
     if cleaned_service:
         clauses.append("flow_service_name(protocol, src_port, dst_port) = %s")
@@ -180,15 +187,134 @@ def _row_to_stored_device(row: tuple[Any, ...]) -> StoredDevice:
 
 
 class Repository:
-    def __init__(self, settings: DatabaseSettings, cipher: SecretCipher | None = None) -> None:
+    def __init__(
+        self,
+        settings: DatabaseSettings,
+        cipher: SecretCipher | None = None,
+        *,
+        pool_max_size: int = 0,
+    ) -> None:
         self._settings = settings
         self._cipher = cipher
+        # Пул включается явно для долгоживущих процессов (collector/admin).
+        # В тестах и разовых CLI-утилитах (healthcheck) по умолчанию
+        # используются обычные одноразовые соединения.
+        self._pool_max_size = max(0, pool_max_size)
+        self._pool: AsyncConnectionPool | None = None
+        self._pool_loop: asyncio.AbstractEventLoop | None = None
+        self._pool_lock: asyncio.Lock | None = None
+        self._pool_lock_loop: asyncio.AbstractEventLoop | None = None
 
-    def _connect(self, *, autocommit: bool = False) -> AsyncConnection:
+    def _connection_kwargs(self, *, autocommit: bool = False) -> dict[str, Any]:
         kwargs = self._settings.connect_kwargs()
         kwargs["connect_timeout"] = 10
         kwargs["autocommit"] = autocommit
-        return AsyncConnection.connect(**kwargs)
+        return kwargs
+
+    @staticmethod
+    def _finish_pool_connections_sync(pool: AsyncConnectionPool) -> None:
+        """Best-effort закрытие сокетов, если event loop пула уже закрыт.
+
+        Штатно пул закрывается через async close() в том же loop. Этот путь
+        нужен только при некорректном использовании Repository из другого
+        (уже остановленного) event loop.
+        """
+        connections = list(getattr(pool, "_pool", ()))
+        for conn in connections:
+            try:
+                pgconn = getattr(conn, "pgconn", None)
+                if pgconn is not None:
+                    pgconn.finish()
+            except Exception:
+                pass
+        try:
+            pool._pool.clear()  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    async def _close_pool(
+        self, pool: AsyncConnectionPool, loop: asyncio.AbstractEventLoop | None
+    ) -> None:
+        """Закрыть пул в том event loop, которому он принадлежит."""
+        current = asyncio.get_running_loop()
+        if loop is None or loop is current:
+            await pool.close()
+            return
+        if loop.is_running() and not loop.is_closed():
+            try:
+                future = asyncio.run_coroutine_threadsafe(pool.close(), loop)
+                await asyncio.wrap_future(future)
+                return
+            except Exception as exc:
+                logger.warning("Не удалось закрыть пул БД в исходном event loop: %s", exc)
+        self._finish_pool_connections_sync(pool)
+
+    async def _get_pool(self) -> AsyncConnectionPool:
+        loop = asyncio.get_running_loop()
+        if self._pool is not None and self._pool_loop is not loop:
+            old_pool = self._pool
+            old_loop = self._pool_loop
+            self._pool = None
+            self._pool_loop = None
+            self._pool_lock = None
+            self._pool_lock_loop = None
+            await self._close_pool(old_pool, old_loop)
+
+        lock = self._pool_lock
+        if lock is None or self._pool_lock_loop is not loop:
+            lock = asyncio.Lock()
+            self._pool_lock = lock
+            self._pool_lock_loop = loop
+        # Первый параллельный запрос (например, gather() на странице «Потоки»)
+        # должен создать ровно один пул, остальные ждут его и переиспользуют.
+        async with lock:
+            if self._pool is not None and self._pool_loop is loop:
+                return self._pool
+            kwargs = self._connection_kwargs()
+            pool = AsyncConnectionPool(
+                "",
+                kwargs=kwargs,
+                min_size=1,
+                max_size=self._pool_max_size,
+                open=False,
+            )
+            try:
+                # wait=False: пул открывается один раз, а ожидание соединений
+                # идёт уже в pool.connection(); при недоступной БД параллельные
+                # запросы не выстраиваются в очередь на повторное открытие.
+                await pool.open(wait=False, timeout=15.0)
+            except BaseException:
+                # В том числе отмена задачи во время открытия: не оставляем пул.
+                try:
+                    await asyncio.shield(pool.close())
+                except BaseException:
+                    pass
+                raise
+            self._pool = pool
+            self._pool_loop = loop
+            return pool
+
+    @asynccontextmanager
+    async def _connection(self, *, autocommit: bool = False) -> AsyncIterator[AsyncConnection]:
+        if autocommit or self._pool_max_size <= 0:
+            async with await AsyncConnection.connect(
+                **self._connection_kwargs(autocommit=autocommit)
+            ) as conn:
+                yield conn
+            return
+        pool = await self._get_pool()
+        async with pool.connection() as conn:
+            yield conn
+
+    async def close(self) -> None:
+        pool = self._pool
+        loop = self._pool_loop
+        self._pool = None
+        self._pool_loop = None
+        self._pool_lock = None
+        self._pool_lock_loop = None
+        if pool is not None:
+            await self._close_pool(pool, loop)
 
     def _require_cipher(self) -> SecretCipher:
         if self._cipher is None:
@@ -196,13 +322,13 @@ class Repository:
         return self._cipher
 
     async def ping(self) -> None:
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             await conn.execute("SELECT 1")
 
     # --- Служебные настройки приложения ---
 
     async def get_setting(self, key: str) -> str | None:
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 "SELECT value FROM app_settings WHERE key = %s", (key,)
             )
@@ -210,7 +336,7 @@ class Repository:
             return row[0] if row else None
 
     async def set_setting(self, key: str, value: str) -> None:
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             async with conn.transaction():
                 await conn.execute(
                     """
@@ -226,7 +352,7 @@ class Repository:
 
     async def list_stored_devices(self, *, enabled_only: bool = False) -> list[StoredDevice]:
         where = " WHERE enabled = true" if enabled_only else ""
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 f"SELECT {_DEVICE_COLUMNS} FROM devices{where} ORDER BY name, id"
             )
@@ -234,7 +360,7 @@ class Repository:
             return [_row_to_stored_device(row) for row in rows]
 
     async def get_stored_device(self, device_id: int) -> StoredDevice | None:
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 f"SELECT {_DEVICE_COLUMNS} FROM devices WHERE id = %s", (device_id,)
             )
@@ -251,7 +377,7 @@ class Repository:
             f"INSERT INTO devices ({', '.join(fields)}) VALUES ({placeholders}) "
             "ON CONFLICT (name) DO NOTHING RETURNING id"
         )
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             async with conn.transaction():
                 cursor = await conn.execute(sql, tuple(columns[name] for name in fields))
                 row = await cursor.fetchone()
@@ -288,7 +414,7 @@ class Repository:
             f"WHERE {where} RETURNING id"
         )
         try:
-            async with await self._connect() as conn:
+            async with self._connection() as conn:
                 async with conn.transaction():
                     cursor = await conn.execute(sql, values)
                     row = await cursor.fetchone()
@@ -324,7 +450,7 @@ class Repository:
             "WHERE devices.snmp_version IS NULL RETURNING id"
         )
         imported = 0
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             async with conn.transaction():
                 for config in devices:
                     columns = config_to_columns(config, cipher)
@@ -335,7 +461,7 @@ class Repository:
         return imported
 
     async def set_device_enabled(self, device_id: int, enabled: bool) -> bool:
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             async with conn.transaction():
                 cursor = await conn.execute(
                     "UPDATE devices SET enabled = %s, updated_at = now() "
@@ -352,7 +478,7 @@ class Repository:
         устройства: иначе материализованные строки старше окна штатного refresh
         остались бы в БД до истечения retention.
         """
-        async with await self._connect(autocommit=True) as conn:
+        async with self._connection(autocommit=True) as conn:
             async with conn.transaction():
                 cursor = await conn.execute(
                     """
@@ -393,7 +519,7 @@ class Repository:
         return True
 
     async def get_device_statuses(self) -> dict[int, DeviceStatus]:
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 "SELECT device_id, last_attempt_at, last_success_at, last_error, "
                 "last_duration_ms FROM collector_state"
@@ -427,7 +553,7 @@ class Repository:
         блокируется и проверяется, что устройство всё ещё включено и его
         настройки не изменились. Устаревший результат отбрасывается (False).
         """
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             async with conn.transaction():
                 current = await conn.execute(
                     "SELECT enabled, updated_at FROM devices WHERE id = %s FOR UPDATE",
@@ -444,24 +570,34 @@ class Repository:
                 ):
                     return False
 
+                selected_indices = [interface.if_index for interface in interfaces]
                 await conn.execute(
                     """
                     UPDATE interfaces
                     SET present = false, updated_at = now()
                     WHERE device_id = %s AND present = true
+                      AND NOT (if_index = ANY(%s::integer[]))
                     """,
-                    (device_id,),
+                    (device_id, selected_indices),
                 )
 
                 interface_ids: dict[int, int] = {}
-                for interface in interfaces:
+                if interfaces:
                     cursor = await conn.execute(
                         """
                         INSERT INTO interfaces (
                             device_id, if_index, name, description, alias,
                             speed_bps, oper_status, present, updated_at
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, true, now())
+                        SELECT
+                            %s, u.if_index, u.name, u.description, u.alias,
+                            u.speed_bps, u.oper_status, true, now()
+                        FROM unnest(
+                            %s::integer[], %s::text[], %s::text[], %s::text[],
+                            %s::bigint[], %s::smallint[]
+                        ) AS u(
+                            if_index, name, description, alias, speed_bps, oper_status
+                        )
                         ON CONFLICT (device_id, if_index) DO UPDATE
                         SET name = EXCLUDED.name,
                             description = EXCLUDED.description,
@@ -470,21 +606,20 @@ class Repository:
                             oper_status = EXCLUDED.oper_status,
                             present = true,
                             updated_at = now()
-                        RETURNING id
+                        RETURNING if_index, id
                         """,
                         (
                             device_id,
-                            interface.if_index,
-                            interface.name,
-                            interface.description,
-                            interface.alias,
-                            interface.speed_bps,
-                            interface.oper_status,
+                            selected_indices,
+                            [interface.name for interface in interfaces],
+                            [interface.description for interface in interfaces],
+                            [interface.alias for interface in interfaces],
+                            [interface.speed_bps for interface in interfaces],
+                            [interface.oper_status for interface in interfaces],
                         ),
                     )
-                    row = await cursor.fetchone()
-                    assert row is not None
-                    interface_ids[interface.if_index] = int(row[0])
+                    rows = await cursor.fetchall()
+                    interface_ids = {int(row[0]): int(row[1]) for row in rows}
 
                 rows = [
                     (
@@ -514,8 +649,13 @@ class Repository:
                     if sample.if_index in interface_ids
                 ]
                 if rows:
-                    async with conn.cursor() as cursor:
-                        await cursor.executemany(_INSERT_SAMPLE, rows)
+                    # Один INSERT ... SELECT unnest() вместо executemany:
+                    # на устройствах с большим числом интерфейсов это один
+                    # запрос и один план вместо сотен отдельных INSERT.
+                    await conn.execute(
+                        _INSERT_SAMPLES,
+                        tuple(list(column) for column in zip(*rows, strict=True)),
+                    )
 
                 await conn.execute(
                     """
@@ -549,7 +689,7 @@ class Repository:
         Как и для успешного опроса, устаревший результат для изменённого,
         отключённого или удалённого устройства не записывается (False).
         """
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             async with conn.transaction():
                 current = await conn.execute(
                     "SELECT enabled, updated_at FROM devices WHERE id = %s FOR UPDATE",
@@ -583,7 +723,7 @@ class Repository:
                 return True
 
     async def heartbeat(self, at: datetime) -> None:
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             async with conn.transaction():
                 await conn.execute(
                     """
@@ -596,7 +736,7 @@ class Repository:
                 )
 
     async def get_last_heartbeat(self) -> datetime | None:
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 "SELECT last_heartbeat_at FROM collector_heartbeat WHERE id = 1"
             )
@@ -613,7 +753,7 @@ class Repository:
         """Записать пачку агрегированных потоков и обновить счётчики экспортёров."""
         if not flows and not exporters:
             return
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             async with conn.transaction():
                 if flows:
                     rows = [
@@ -635,8 +775,12 @@ class Repository:
                         )
                         for flow in flows
                     ]
+                    # COPY вместо executemany: на больших пачках потоков это
+                    # в разы дешевле по CPU и WAL на стороне PostgreSQL.
                     async with conn.cursor() as cursor:
-                        await cursor.executemany(_INSERT_FLOW_RECORD, rows)
+                        async with cursor.copy(_COPY_FLOW_RECORDS) as copy:
+                            for row in rows:
+                                await copy.write_row(row)
                 if exporters:
                     exporter_rows = [
                         (
@@ -663,7 +807,7 @@ class Repository:
 
     async def get_interface_loads(self, limit: int = 200) -> list[dict[str, Any]]:
         """Последний замер каждого активного интерфейса за последние 15 минут."""
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 """
                 WITH latest AS (
@@ -713,7 +857,7 @@ class Repository:
 
     async def get_interface_load_count(self) -> int:
         """Число активных интерфейсов со свежими замерами (без ограничения выдачи)."""
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 """
                 SELECT count(DISTINCT s.interface_id)
@@ -728,7 +872,7 @@ class Repository:
         return int(row[0]) if row else 0
 
     async def get_traffic_interfaces(self) -> list[dict[str, Any]]:
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 """
                 SELECT
@@ -767,7 +911,7 @@ class Repository:
         """Ряд скорости интерфейса: сырые замеры или часовые агрегаты."""
         if until is None:
             until = datetime.now(timezone.utc)
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             if hourly:
                 cursor = await conn.execute(
                     """
@@ -839,7 +983,7 @@ class Repository:
         if until is None:
             until = datetime.now(timezone.utc)
         where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 f"""
                 SELECT
@@ -882,7 +1026,7 @@ class Repository:
         # bucket_seconds формируется маршрутом из фиксированного набора значений.
         interval = f"{int(bucket_seconds)} seconds"
         where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 f"""
                 SELECT
@@ -920,7 +1064,7 @@ class Repository:
         if until is None:
             until = datetime.now(timezone.utc)
         where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 f"""
                 SELECT
@@ -965,7 +1109,7 @@ class Repository:
         if until is None:
             until = datetime.now(timezone.utc)
         where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 f"""
                 SELECT
@@ -1004,7 +1148,7 @@ class Repository:
     ) -> list[str]:
         if until is None:
             until = datetime.now(timezone.utc)
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 """
                 SELECT DISTINCT flow_service_name(protocol, src_port, dst_port) AS service
@@ -1031,7 +1175,7 @@ class Repository:
         if until is None:
             until = datetime.now(timezone.utc)
         where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 f"""
                 SELECT
@@ -1070,7 +1214,7 @@ class Repository:
         if until is None:
             until = datetime.now(timezone.utc)
         where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 f"""
                 SELECT
@@ -1109,7 +1253,7 @@ class Repository:
         if until is None:
             until = datetime.now(timezone.utc)
         where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 f"""
                 SELECT
@@ -1158,7 +1302,7 @@ class Repository:
         if until is None:
             until = datetime.now(timezone.utc)
         where, params = _flow_conditions(since, until, src_ip, dst_ip, service)
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 f"""
                 SELECT
@@ -1189,7 +1333,7 @@ class Repository:
         ]
 
     async def list_flow_exporters(self, limit: int = 500) -> list[FlowExporterStatus]:
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             cursor = await conn.execute(
                 """
                 SELECT host(exporter_ip), exporter_id, protocol_version,
@@ -1222,7 +1366,7 @@ class Repository:
 
     async def prune_flow_exporters(self, older_than: datetime) -> int:
         """Удалить записи экспортёров, не присылавших пакеты с указанного времени."""
-        async with await self._connect() as conn:
+        async with self._connection() as conn:
             async with conn.transaction():
                 cursor = await conn.execute(
                     "DELETE FROM flow_exporters WHERE last_seen_at < %s",

@@ -9,6 +9,7 @@ FlowDecoder должен использоваться для всего врем
 from __future__ import annotations
 
 import ipaddress
+import socket
 import struct
 import time
 from collections.abc import Callable, Mapping
@@ -186,9 +187,9 @@ def _ip_from_raw(raw: bytes | None) -> str | None:
     if not raw:
         return None
     if len(raw) == 4:
-        return str(ipaddress.IPv4Address(raw))
+        return socket.inet_ntop(socket.AF_INET, raw)
     if len(raw) == 16:
-        return str(ipaddress.IPv6Address(raw))
+        return socket.inet_ntop(socket.AF_INET6, raw)
     raise _InvalidRecord(f"некорректная длина IP-адреса: {len(raw)}")
 
 
@@ -241,6 +242,7 @@ class FlowDecoder:
         self._max_records = max_records_per_packet
         self._templates: dict[tuple[str, int, int, int, int], _Template] = {}
         self._last_prune_at = float("-inf")
+        self._exporter_cache: dict[str, str] = {}
 
     # --- Кеш шаблонов ---
 
@@ -330,10 +332,15 @@ class FlowDecoder:
         пригодной временной метки; для NetFlow v5/v9/IPFIX время обычно берётся
         из заголовка/полей записи.
         """
-        try:
-            exporter_ip = str(ipaddress.ip_address(exporter))
-        except ValueError as exc:
-            raise FlowParseError(f"некорректный адрес экспортёра: {exporter!r}") from exc
+        exporter_ip = self._exporter_cache.get(exporter)
+        if exporter_ip is None:
+            try:
+                exporter_ip = str(ipaddress.ip_address(exporter))
+            except ValueError as exc:
+                raise FlowParseError(f"некорректный адрес экспортёра: {exporter!r}") from exc
+            if len(self._exporter_cache) >= 256:
+                self._exporter_cache.clear()
+            self._exporter_cache[exporter] = exporter_ip
         raw = bytes(data)
         if len(raw) < 2:
             raise FlowParseError("датаграмма слишком короткая")
@@ -401,8 +408,8 @@ class FlowDecoder:
                     ),
                     exporter=exporter,
                     exporter_id=0,
-                    src_ip=str(ipaddress.IPv4Address(src_raw)),
-                    dst_ip=str(ipaddress.IPv4Address(dst_raw)),
+                    src_ip=socket.inet_ntop(socket.AF_INET, src_raw),
+                    dst_ip=socket.inet_ntop(socket.AF_INET, dst_raw),
                     protocol=protocol,
                     src_port=src_port,
                     dst_port=dst_port,

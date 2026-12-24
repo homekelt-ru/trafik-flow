@@ -916,9 +916,77 @@ async def test_flow_service_reverse_ports_and_ipv6_search() -> None:
     partial_ipv6 = await repo.get_flow_summary(since, until=until, dst_ip="2001:db8:")
     assert partial_ipv6["bytes"] == 500
 
+    # IPv6 с идентификатором зоны не должен приводить к ошибке приведения к inet.
+    scoped_ipv6 = await repo.get_flow_summary(
+        since, until=until, src_ip="fe80::1%eth0"
+    )
+    assert scoped_ipv6["bytes"] == 0
+
     # Управляющие символы в фильтрах не должны ломать SQL-запросы.
     safe = await repo.get_flow_summary(since, until=until, src_ip="\x00", service="\x00")
     assert safe["bytes"] == 800
+
+
+async def test_pooled_repository_reuses_connections_and_closes() -> None:
+    repo = Repository(SETTINGS, CIPHER, pool_max_size=3)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    try:
+        await repo.ping()
+        device_id = await repo.create_device(_device("pooled"), enabled=True)
+        await repo.save_poll_success(
+            device_id=device_id,
+            interfaces=[_iface(1, "ether1")],
+            samples=[_sample(1, now, in_bps=1000.0, out_bps=500.0)],
+            polled_at=now,
+            duration_ms=1,
+        )
+        await repo.save_flow_batch(
+            [
+                FlowRecord(
+                    timestamp=now,
+                    exporter="192.0.2.1",
+                    exporter_id=1,
+                    src_ip="10.0.0.1",
+                    dst_ip="10.0.0.2",
+                    protocol=6,
+                    src_port=12345,
+                    dst_port=443,
+                    bytes=512,
+                    packets=4,
+                    flows=1,
+                )
+            ],
+            [],
+        )
+        summary = await repo.get_flow_summary(
+            now - timedelta(minutes=1), until=now + timedelta(minutes=1)
+        )
+        assert summary["bytes"] == 512
+        pool = repo._pool
+        assert pool is not None
+        # Все операции выполнены через пул; повторные запросы не открывают новые соединения.
+        assert pool.get_stats()["requests_num"] >= 5
+        assert pool.get_stats()["pool_size"] <= 3
+    finally:
+        await repo.close()
+    assert repo._pool is None
+
+
+async def test_flow_functions_allow_parallel_queries_and_indexes_cleaned() -> None:
+    with _connect() as conn:
+        parallel = conn.execute(
+            "SELECT proname, proparallel FROM pg_proc "
+            "WHERE proname IN ('flow_protocol_name', 'flow_service_name') "
+            "ORDER BY proname"
+        ).fetchall()
+        indexes = conn.execute(
+            "SELECT indexname FROM pg_indexes "
+            "WHERE tablename = 'flow_records' "
+            "AND indexname IN ('flow_records_protocol_time_idx', "
+            "'flow_records_exporter_time_idx')"
+        ).fetchall()
+    assert parallel == [("flow_protocol_name", "s"), ("flow_service_name", "s")]
+    assert indexes == []
 
 
 async def test_interface_analytics_queries() -> None:
@@ -1118,8 +1186,27 @@ def test_admin_dashboard_pages_with_real_data() -> None:
     assert "10.0.0.1" in flows.text
     assert "10.0.0.2" in flows.text
     assert "TCP" in flows.text
+    scoped = client.get("/flows?period=24h&src_ip=fe80::1%25eth0")
+    assert scoped.status_code == 200
     assert "192.0.2.1" in flows.text
     assert "<svg" in flows.text
+
+
+def test_admin_app_lifespan_closes_pool_and_can_be_recreated() -> None:
+    admin = AdminSettings(
+        username="admin",
+        password="admin-pass-123",
+        session_secret="s" * 48,
+        cookie_secure=False,
+    )
+    for _ in range(2):
+        repo = Repository(SETTINGS, CIPHER, pool_max_size=3)
+        app = create_app(admin, repo, CIPHER)
+        with TestClient(app, follow_redirects=False) as client:
+            health = client.get("/healthz")
+            assert health.status_code == 200
+            assert repo._pool is not None
+        assert repo._pool is None
 
 
 async def test_heartbeat_roundtrip() -> None:

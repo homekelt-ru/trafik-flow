@@ -141,6 +141,15 @@ class _FakeFlowRepo:
                 "sources": 1,
                 "destinations": 1,
             },
+            {
+                "protocol": 99,
+                "name": "proto-99",
+                "bytes": 1,
+                "packets": 1,
+                "flows": 1,
+                "sources": 1,
+                "destinations": 1,
+            },
         ]
 
     async def get_flow_services(
@@ -271,6 +280,9 @@ async def test_build_flow_context() -> None:
     assert context["service_rows"][0]["share_pct"] == 75.0
     assert "HTTPS" in str(context["service_chart"])
     assert "SIP" in context["service_options"]
+    assert "TCP" not in context["service_options"]
+    assert "UDP" not in context["service_options"]
+    assert "proto-99" in context["service_options"]
     assert context["filters"] == {"src_ip": "", "dst_ip": "", "service": ""}
     assert context["has_filters"] is False
     flow_chart = str(context["flow_chart"])

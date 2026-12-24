@@ -18,8 +18,43 @@ from ..charts import (
     format_percent,
     line_chart,
 )
-from ..flows import FlowExporterStatus
+from ..flows import PROTOCOL_NAMES, FlowExporterStatus
 from ..repository import Repository
+
+# Статический набор служб, которые умеет классифицировать flow_service_name().
+# Список в фильтре не требует отдельного сканирования flow_records за период.
+_KNOWN_SERVICE_NAMES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            "BGP",
+            "DHCP",
+            "DNS",
+            "FTP",
+            "GRE",
+            "HTTP",
+            "HTTPS",
+            "IMAP",
+            "IPsec",
+            "MySQL",
+            "NTP",
+            "OpenVPN",
+            "POP3",
+            "PostgreSQL",
+            "RDP",
+            "Redis",
+            "SIP",
+            "SMTP",
+            "SNMP",
+            "SSH",
+            "SMB",
+            "Telnet",
+            "WireGuard",
+            "Другое (TCP)",
+            "Другое (UDP)",
+            *(set(PROTOCOL_NAMES.values()) - {"TCP", "UDP"}),
+        }
+    )
+)
 
 PERIODS: tuple[tuple[str, str, int], ...] = (
     ("15m", "15 минут", 15 * 60),
@@ -108,7 +143,6 @@ async def build_flow_context(
         timeseries,
         protocols,
         services,
-        service_options,
         sources,
         destinations,
         conversations,
@@ -119,7 +153,6 @@ async def build_flow_context(
         repository.get_flow_timeseries(since, bucket_seconds, until=now, **filter_kwargs),
         repository.get_flow_protocols(since, until=now, **filter_kwargs),
         repository.get_flow_services(since, until=now, **filter_kwargs),
-        repository.get_flow_service_options(since, until=now),
         repository.get_top_flow_sources(since, 15, until=now, **filter_kwargs),
         repository.get_top_flow_destinations(since, 15, until=now, **filter_kwargs),
         repository.get_top_flow_conversations(since, 50, until=now, **filter_kwargs),
@@ -129,8 +162,19 @@ async def build_flow_context(
 
     total_bytes = summary["bytes"]
     has_data = total_bytes > 0 or summary["packets"] > 0 or summary["flows"] > 0
-    if filters["service"] and filters["service"] not in service_options:
-        service_options = sorted([*service_options, filters["service"]])
+    service_option_set = {
+        *_KNOWN_SERVICE_NAMES,
+        *(row["name"] for row in services if row["name"]),
+    }
+    # Редкие протоколы без имени классифицируются как proto-N; добавляем их
+    # из уже полученной сводки по протоколам, не сканируя flow_records снова.
+    for protocol_row in protocols:
+        protocol_number = int(protocol_row["protocol"])
+        if protocol_number not in PROTOCOL_NAMES and protocol_number not in (6, 17):
+            service_option_set.add(f"proto-{protocol_number}")
+    if filters["service"]:
+        service_option_set.add(filters["service"])
+    service_options = sorted(service_option_set)
     has_period_data = has_data
     if has_filters and not has_data:
         period_summary = await repository.get_flow_summary(since, until=now)

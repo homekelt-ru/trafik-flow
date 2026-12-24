@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from psycopg import errors as pg_errors
@@ -61,6 +61,66 @@ class _ExporterAccumulator:
         )
 
 
+class _PendingFlow:
+    """Мутабельный аккумулятор потока на время окна агрегации.
+
+    В отличие от frozen FlowRecord не создаёт новый объект на каждую
+    повторную запись с тем же ключом — при высокой нагрузке это заметно
+    снижает нагрузку на CPU и сборщик мусора.
+    """
+
+    __slots__ = (
+        "timestamp",
+        "exporter",
+        "exporter_id",
+        "src_ip",
+        "dst_ip",
+        "protocol",
+        "src_port",
+        "dst_port",
+        "input_if",
+        "output_if",
+        "direction",
+        "bytes",
+        "packets",
+        "flows",
+    )
+
+    def __init__(self, record: FlowRecord, timestamp: datetime) -> None:
+        self.timestamp = timestamp
+        self.exporter = record.exporter
+        self.exporter_id = record.exporter_id
+        self.src_ip = record.src_ip
+        self.dst_ip = record.dst_ip
+        self.protocol = record.protocol
+        self.src_port = record.src_port
+        self.dst_port = record.dst_port
+        self.input_if = record.input_if
+        self.output_if = record.output_if
+        self.direction = record.direction
+        self.bytes = record.bytes
+        self.packets = record.packets
+        self.flows = record.flows
+
+    def as_record(self) -> FlowRecord:
+        return FlowRecord(
+            timestamp=self.timestamp,
+            exporter=self.exporter,
+            exporter_id=self.exporter_id,
+            src_ip=self.src_ip,
+            dst_ip=self.dst_ip,
+            protocol=self.protocol,
+            src_port=self.src_port,
+            dst_port=self.dst_port,
+            input_if=self.input_if,
+            output_if=self.output_if,
+            direction=self.direction,
+            bytes=self.bytes,
+            packets=self.packets,
+            flows=self.flows,
+        )
+
+
 class _DatagramQueueProtocol(asyncio.DatagramProtocol):
     """Складывает UDP-датаграммы в ограниченную очередь, не блокируя loop."""
 
@@ -112,7 +172,7 @@ class FlowReceiver:
         self._queue: asyncio.Queue[tuple[bytes, str, int]] = asyncio.Queue(
             maxsize=settings.queue_size
         )
-        self._pending: dict[tuple[object, ...], FlowRecord] = {}
+        self._pending: dict[tuple[object, ...], _PendingFlow] = {}
         self._stats: dict[tuple[str, int], _ExporterAccumulator] = {}
         self._transport: asyncio.BaseTransport | None = None
         self._protocol: _DatagramQueueProtocol | None = None
@@ -133,11 +193,6 @@ class FlowReceiver:
             )
             self._stats[key] = accumulator
         return accumulator
-
-    def _bucket_time(self, timestamp: datetime) -> datetime:
-        seconds = int(timestamp.timestamp())
-        bucket = seconds - (seconds % self._settings.aggregation_seconds)
-        return datetime.fromtimestamp(bucket, tz=timezone.utc)
 
     def _process_datagram(
         self, raw: bytes, exporter: str, exporter_port: int, protocol: _DatagramQueueProtocol
@@ -176,8 +231,15 @@ class FlowReceiver:
         accumulator.packets_received += 1
         accumulator.flows_received += len(packet.records)
 
+        aggregation = self._settings.aggregation_seconds
+        bucket_cache: dict[int, datetime] = {}
         for record in packet.records:
-            bucket = self._bucket_time(record.timestamp)
+            seconds = int(record.timestamp.timestamp())
+            bucket_seconds = seconds - (seconds % aggregation)
+            bucket = bucket_cache.get(bucket_seconds)
+            if bucket is None:
+                bucket = datetime.fromtimestamp(bucket_seconds, tz=timezone.utc)
+                bucket_cache[bucket_seconds] = bucket
             key = (
                 bucket,
                 record.exporter,
@@ -193,14 +255,11 @@ class FlowReceiver:
             )
             existing = self._pending.get(key)
             if existing is not None:
-                self._pending[key] = replace(
-                    existing,
-                    bytes=min(MAX_COUNTER_VALUE, existing.bytes + record.bytes),
-                    packets=min(MAX_COUNTER_VALUE, existing.packets + record.packets),
-                    flows=min(MAX_COUNTER_VALUE, existing.flows + record.flows),
-                )
+                existing.bytes = min(MAX_COUNTER_VALUE, existing.bytes + record.bytes)
+                existing.packets = min(MAX_COUNTER_VALUE, existing.packets + record.packets)
+                existing.flows = min(MAX_COUNTER_VALUE, existing.flows + record.flows)
             elif len(self._pending) < self._settings.max_pending_records:
-                self._pending[key] = replace(record, timestamp=bucket)
+                self._pending[key] = _PendingFlow(record, bucket)
             else:
                 accumulator.dropped_records += 1
                 accumulator.last_error = "Буфер потоков переполнен: запись отброшена"
@@ -225,7 +284,7 @@ class FlowReceiver:
                 dropped_acc.last_error = "Очередь UDP-приёмника переполнена: пакет отброшен"
         if not self._pending and not self._stats:
             return True
-        flows = list(self._pending.values())
+        flows = [item.as_record() for item in self._pending.values()]
         exporters = [item.as_delta() for item in self._stats.values()]
         try:
             await self._repository.save_flow_batch(flows, exporters)

@@ -10,6 +10,7 @@ import os
 import secrets
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -137,11 +138,24 @@ def create_app(
     snmp_tester: SnmpTester = tester or _default_tester
     required_signature = _auth_signature(admin_settings)
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):  # type: ignore[no-untyped-def]
+        try:
+            yield
+        finally:
+            close = getattr(repository, "close", None)
+            if callable(close):
+                try:
+                    await close()
+                except Exception as exc:  # pragma: no cover - закрытие пула при остановке
+                    logger.warning("Не удалось закрыть подключения к БД: %s", _format_error(exc))
+
     app = FastAPI(
         title="Trafik Flow Admin",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=lifespan,
     )
     app.add_middleware(
         SessionMiddleware,
@@ -792,7 +806,9 @@ def main() -> int:
     if log_level not in {"critical", "error", "warning", "info", "debug", "trace"}:
         log_level = "info"
 
-    app = create_app(admin_settings, Repository(database, cipher), cipher)
+    app = create_app(
+        admin_settings, Repository(database, cipher, pool_max_size=10), cipher
+    )
     import uvicorn
 
     uvicorn.run(
