@@ -135,6 +135,64 @@ _ROLLUP_SQL = {
 }
 
 
+_RAW_ROLLUP_INSERT = (
+    """
+    INSERT INTO flow_stats_5m (
+        bucket, exporter_ip, protocol, service, bytes, packets, flows
+    )
+    SELECT time_bucket(INTERVAL '5 minutes', time), exporter_ip,
+           protocol,
+           flow_service_name(protocol, src_port, dst_port),
+           sum(bytes)::bigint, sum(packets)::bigint,
+           sum(flows)::bigint
+    FROM flow_records WHERE time >= %s AND time < %s
+    GROUP BY 1, 2, 3, 4
+    """,
+    """
+    INSERT INTO flow_sources_5m (bucket, src_ip, bytes, packets, flows)
+    SELECT time_bucket(INTERVAL '5 minutes', time), src_ip,
+           sum(bytes)::bigint, sum(packets)::bigint,
+           sum(flows)::bigint
+    FROM flow_records WHERE time >= %s AND time < %s
+    GROUP BY 1, 2
+    """,
+    """
+    INSERT INTO flow_destinations_5m (bucket, dst_ip, bytes, packets, flows)
+    SELECT time_bucket(INTERVAL '5 minutes', time), dst_ip,
+           sum(bytes)::bigint, sum(packets)::bigint,
+           sum(flows)::bigint
+    FROM flow_records WHERE time >= %s AND time < %s
+    GROUP BY 1, 2
+    """,
+    """
+    INSERT INTO flow_ports_5m (
+        bucket, protocol, service, dst_port, bytes, packets, flows
+    )
+    SELECT time_bucket(INTERVAL '5 minutes', time), protocol,
+           flow_service_name(protocol, src_port, dst_port),
+           COALESCE(dst_port, -1),
+           sum(bytes)::bigint, sum(packets)::bigint,
+           sum(flows)::bigint
+    FROM flow_records WHERE time >= %s AND time < %s
+    GROUP BY 1, 2, 3, 4
+    """,
+    """
+    INSERT INTO flow_pairs_5m (
+        bucket, exporter_ip, protocol, service, src_ip, dst_ip,
+        bytes, packets, flows
+    )
+    SELECT time_bucket(INTERVAL '5 minutes', time), exporter_ip,
+           protocol,
+           flow_service_name(protocol, src_port, dst_port),
+           src_ip, dst_ip,
+           sum(bytes)::bigint, sum(packets)::bigint,
+           sum(flows)::bigint
+    FROM flow_records WHERE time >= %s AND time < %s
+    GROUP BY 1, 2, 3, 4, 5, 6
+    """,
+)
+
+
 def _bucket_5m(timestamp: datetime) -> datetime:
     utc = timestamp.astimezone(timezone.utc)
     return utc.replace(minute=(utc.minute // 5) * 5, second=0, microsecond=0)
@@ -1214,16 +1272,17 @@ class Repository:
         """Пересобрать 5m-агрегаты за последние минуты из сырых flow_records.
 
         Запускается при старте коллектора: подхватывает строки, записанные
-        старым контейнером во время миграции/перезапуска, и исключает
+        старым контейнером во время обновления/перезапуска, и исключает
         расхождение агрегатов с flow_records.
         """
         reference = as_of if as_of is not None else datetime.now(timezone.utc)
         utc = reference.astimezone(timezone.utc)
         start = _bucket_5m(utc - timedelta(minutes=max(1, minutes)))
+        end = utc + timedelta(microseconds=1)
         async with self._connection() as conn:
             async with conn.transaction():
                 await conn.execute("SET LOCAL lock_timeout = '5s'")
-                await conn.execute("SET LOCAL statement_timeout = '30000ms'")
+                await conn.execute("SET LOCAL statement_timeout = '120000ms'")
                 await conn.execute(
                     "SELECT pg_advisory_xact_lock(%s)", (_ROLLUP_REFRESH_LOCK_ID,)
                 )
@@ -1231,64 +1290,8 @@ class Repository:
                     await conn.execute(
                         f"DELETE FROM flow_{kind}_5m WHERE bucket >= %s", (start,)
                     )
-                backfill_sql = (
-                    """
-                    INSERT INTO flow_stats_5m (
-                        bucket, exporter_ip, protocol, service, bytes, packets, flows
-                    )
-                    SELECT time_bucket(INTERVAL '5 minutes', time), exporter_ip,
-                           protocol,
-                           flow_service_name(protocol, src_port, dst_port),
-                           sum(bytes)::bigint, sum(packets)::bigint,
-                           sum(flows)::bigint
-                    FROM flow_records WHERE time >= %s AND time <= %s
-                    GROUP BY 1, 2, 3, 4
-                    """,
-                    """
-                    INSERT INTO flow_sources_5m (bucket, src_ip, bytes, packets, flows)
-                    SELECT time_bucket(INTERVAL '5 minutes', time), src_ip,
-                           sum(bytes)::bigint, sum(packets)::bigint,
-                           sum(flows)::bigint
-                    FROM flow_records WHERE time >= %s AND time <= %s
-                    GROUP BY 1, 2
-                    """,
-                    """
-                    INSERT INTO flow_destinations_5m (bucket, dst_ip, bytes, packets, flows)
-                    SELECT time_bucket(INTERVAL '5 minutes', time), dst_ip,
-                           sum(bytes)::bigint, sum(packets)::bigint,
-                           sum(flows)::bigint
-                    FROM flow_records WHERE time >= %s AND time <= %s
-                    GROUP BY 1, 2
-                    """,
-                    """
-                    INSERT INTO flow_ports_5m (
-                        bucket, protocol, service, dst_port, bytes, packets, flows
-                    )
-                    SELECT time_bucket(INTERVAL '5 minutes', time), protocol,
-                           flow_service_name(protocol, src_port, dst_port),
-                           COALESCE(dst_port, -1),
-                           sum(bytes)::bigint, sum(packets)::bigint,
-                           sum(flows)::bigint
-                    FROM flow_records WHERE time >= %s AND time <= %s
-                    GROUP BY 1, 2, 3, 4
-                    """,
-                    """
-                    INSERT INTO flow_pairs_5m (
-                        bucket, exporter_ip, protocol, service, src_ip, dst_ip,
-                        bytes, packets, flows
-                    )
-                    SELECT time_bucket(INTERVAL '5 minutes', time), exporter_ip,
-                           protocol,
-                           flow_service_name(protocol, src_port, dst_port),
-                           src_ip, dst_ip,
-                           sum(bytes)::bigint, sum(packets)::bigint,
-                           sum(flows)::bigint
-                    FROM flow_records WHERE time >= %s AND time <= %s
-                    GROUP BY 1, 2, 3, 4, 5, 6
-                    """,
-                )
-                for statement in backfill_sql:
-                    await conn.execute(statement, (start, utc))
+                for statement in _RAW_ROLLUP_INSERT:
+                    await conn.execute(statement, (start, end))
                 dirty_start = _bucket_hour(start)
                 dirty_end = _bucket_hour(utc)
                 await conn.execute(
@@ -1302,6 +1305,116 @@ class Repository:
                     """,
                     (dirty_start, dirty_end),
                 )
+
+    async def backfill_flow_rollups_step(
+        self, *, chunk_minutes: int = 15, as_of: datetime | None = None
+    ) -> bool:
+        """Один шаг фонового дозаполнения истории из flow_records.
+
+        Идёт от свежих данных к старым 15-минутными окнами, сохраняя курсор
+        в app_settings. Возвращает True, если остались более старые окна.
+        """
+        reference = as_of if as_of is not None else datetime.now(timezone.utc)
+        utc = reference.astimezone(timezone.utc)
+        async with self._connection() as conn:
+            async with conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '5s'")
+                await conn.execute("SET LOCAL statement_timeout = '120000ms'")
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(%s)", (_ROLLUP_REFRESH_LOCK_ID,)
+                )
+                cursor = await conn.execute(
+                    "SELECT key, value FROM app_settings "
+                    "WHERE key IN ('flow_backfill_cursor', 'flow_backfill_min')"
+                )
+                values = {row[0]: row[1] for row in await cursor.fetchall()}
+                if "flow_backfill_cursor" not in values:
+                    backfill_cursor = _bucket_5m(utc - timedelta(minutes=30))
+                    min_cursor = await conn.execute(
+                        "SELECT min(time) FROM flow_records"
+                    )
+                    min_row = await min_cursor.fetchone()
+                    min_time = min_row[0] if min_row is not None else None
+                    await conn.execute(
+                        "INSERT INTO app_settings (key, value, updated_at) "
+                        "VALUES ('flow_backfill_cursor', %s, now()) "
+                        "ON CONFLICT (key) DO UPDATE SET "
+                        "value = EXCLUDED.value, updated_at = now()",
+                        (backfill_cursor.isoformat(),),
+                    )
+                    if min_time is None:
+                        await conn.execute(
+                            "INSERT INTO app_settings (key, value, updated_at) "
+                            "VALUES ('flow_backfill_min', '', now()) "
+                            "ON CONFLICT (key) DO UPDATE SET "
+                            "value = EXCLUDED.value, updated_at = now()"
+                        )
+                        return False
+                    min_time = min_time.astimezone(timezone.utc)
+                    await conn.execute(
+                        "INSERT INTO app_settings (key, value, updated_at) "
+                        "VALUES ('flow_backfill_min', %s, now()) "
+                        "ON CONFLICT (key) DO UPDATE SET "
+                        "value = EXCLUDED.value, updated_at = now()",
+                        (min_time.isoformat(),),
+                    )
+                else:
+                    backfill_cursor = datetime.fromisoformat(
+                        values["flow_backfill_cursor"]
+                    )
+                    if backfill_cursor.tzinfo is None:
+                        backfill_cursor = backfill_cursor.replace(
+                            tzinfo=timezone.utc
+                        )
+                    min_raw = values.get("flow_backfill_min", "")
+                    if not min_raw:
+                        return False
+                    min_time = datetime.fromisoformat(min_raw)
+                    if min_time.tzinfo is None:
+                        min_time = min_time.replace(tzinfo=timezone.utc)
+
+                backfill_cursor = _bucket_5m(backfill_cursor)
+                min_bucket = _bucket_5m(min_time)
+                if backfill_cursor <= min_bucket:
+                    return False
+                chunk_start = _bucket_5m(
+                    backfill_cursor - timedelta(minutes=max(1, chunk_minutes))
+                )
+                if chunk_start < min_bucket:
+                    chunk_start = min_bucket
+                if chunk_start >= backfill_cursor:
+                    return False
+                for kind, _keys in _ROLLUP_COMMON:
+                    await conn.execute(
+                        f"DELETE FROM flow_{kind}_5m "
+                        "WHERE bucket >= %s AND bucket < %s",
+                        (chunk_start, backfill_cursor),
+                    )
+                for statement in _RAW_ROLLUP_INSERT:
+                    await conn.execute(
+                        statement, (chunk_start, backfill_cursor)
+                    )
+                dirty_start = _bucket_hour(chunk_start)
+                dirty_end = _bucket_hour(
+                    backfill_cursor - timedelta(microseconds=1)
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO flow_rollup_dirty (bucket, changed_at)
+                    SELECT hour_bucket, clock_timestamp()
+                    FROM generate_series(%s::timestamptz, %s::timestamptz,
+                                         INTERVAL '1 hour') AS t(hour_bucket)
+                    ON CONFLICT (bucket) DO UPDATE
+                    SET changed_at = EXCLUDED.changed_at
+                    """,
+                    (dirty_start, dirty_end),
+                )
+                await conn.execute(
+                    "UPDATE app_settings SET value = %s, updated_at = now() "
+                    "WHERE key = 'flow_backfill_cursor'",
+                    (chunk_start.isoformat(),),
+                )
+                return chunk_start > min_bucket
 
     # --- Аналитика для встроенной веб-панели ---
 

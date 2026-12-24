@@ -1087,6 +1087,58 @@ async def test_flow_rollup_refresh_and_live_views() -> None:
     )["bytes"] == 1892
 
 
+async def test_flow_backfill_step_restores_history_in_chunks() -> None:
+    repo = _repo()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    old_ts = (now - timedelta(hours=3)).replace(minute=7, second=0, microsecond=0)
+    await repo.save_flow_batch(
+        [
+            FlowRecord(
+                timestamp=old_ts,
+                exporter="192.0.2.1",
+                exporter_id=1,
+                src_ip="10.0.0.7",
+                dst_ip="10.0.0.8",
+                protocol=6,
+                src_port=12345,
+                dst_port=443,
+                bytes=777,
+                packets=3,
+                flows=1,
+            )
+        ],
+        [],
+    )
+    tables = (
+        "flow_stats_5m", "flow_stats_1h",
+        "flow_sources_5m", "flow_sources_1h", "flow_sources_1d",
+        "flow_destinations_5m", "flow_destinations_1h", "flow_destinations_1d",
+        "flow_ports_5m", "flow_ports_1h", "flow_ports_1d",
+        "flow_pairs_5m", "flow_pairs_1h", "flow_pairs_1d",
+    )
+    with _connect(autocommit=True) as conn:
+        conn.execute("TRUNCATE TABLE " + ", ".join(tables))
+        conn.execute("TRUNCATE TABLE flow_rollup_dirty")
+        conn.execute("DELETE FROM app_settings WHERE key LIKE 'flow_backfill%'")
+    as_of = now + timedelta(hours=1)
+    more = await repo.backfill_flow_rollups_step(
+        chunk_minutes=60, as_of=as_of
+    )
+    steps = 1
+    while more and steps < 20:
+        more = await repo.backfill_flow_rollups_step(
+            chunk_minutes=60, as_of=as_of
+        )
+        steps += 1
+    assert more is False
+    await repo.refresh_flow_rollups()
+    summary = await repo.get_flow_summary(
+        now - timedelta(days=7), until=now
+    )
+    assert summary["bytes"] == 777
+    assert summary["sources"] == 1
+
+
 async def test_python_service_classification_matches_sql() -> None:
     cases = [
         (6, 12345, 443),

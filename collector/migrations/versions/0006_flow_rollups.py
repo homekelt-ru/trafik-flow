@@ -48,79 +48,6 @@ _SUFFIXES = {
     "pairs": ("5m", "1h", "1d"),
 }
 
-_BACKFILL_5M = (
-    """
-    INSERT INTO flow_stats_5m (
-        bucket, exporter_ip, protocol, service, bytes, packets, flows
-    )
-    SELECT
-        time_bucket(INTERVAL '5 minutes', time),
-        exporter_ip,
-        protocol,
-        flow_service_name(protocol, src_port, dst_port),
-        sum(bytes)::bigint,
-        sum(packets)::bigint,
-        sum(flows)::bigint
-    FROM flow_records
-    GROUP BY 1, 2, 3, 4
-    """,
-    """
-    INSERT INTO flow_sources_5m (bucket, src_ip, bytes, packets, flows)
-    SELECT
-        time_bucket(INTERVAL '5 minutes', time),
-        src_ip,
-        sum(bytes)::bigint,
-        sum(packets)::bigint,
-        sum(flows)::bigint
-    FROM flow_records
-    GROUP BY 1, 2
-    """,
-    """
-    INSERT INTO flow_destinations_5m (bucket, dst_ip, bytes, packets, flows)
-    SELECT
-        time_bucket(INTERVAL '5 minutes', time),
-        dst_ip,
-        sum(bytes)::bigint,
-        sum(packets)::bigint,
-        sum(flows)::bigint
-    FROM flow_records
-    GROUP BY 1, 2
-    """,
-    """
-    INSERT INTO flow_ports_5m (
-        bucket, protocol, service, dst_port, bytes, packets, flows
-    )
-    SELECT
-        time_bucket(INTERVAL '5 minutes', time),
-        protocol,
-        flow_service_name(protocol, src_port, dst_port),
-        COALESCE(dst_port, -1),
-        sum(bytes)::bigint,
-        sum(packets)::bigint,
-        sum(flows)::bigint
-    FROM flow_records
-    GROUP BY 1, 2, 3, 4
-    """,
-    """
-    INSERT INTO flow_pairs_5m (
-        bucket, exporter_ip, protocol, service, src_ip, dst_ip,
-        bytes, packets, flows
-    )
-    SELECT
-        time_bucket(INTERVAL '5 minutes', time),
-        exporter_ip,
-        protocol,
-        flow_service_name(protocol, src_port, dst_port),
-        src_ip,
-        dst_ip,
-        sum(bytes)::bigint,
-        sum(packets)::bigint,
-        sum(flows)::bigint
-    FROM flow_records
-    GROUP BY 1, 2, 3, 4, 5, 6
-    """,
-)
-
 _INDEXES = (
     "CREATE INDEX flow_pairs_5m_src_idx ON flow_pairs_5m (src_ip, bucket DESC)",
     "CREATE INDEX flow_pairs_5m_dst_idx ON flow_pairs_5m (dst_ip, bucket DESC)",
@@ -132,33 +59,6 @@ _INDEXES = (
     "CREATE INDEX flow_pairs_1d_dst_idx ON flow_pairs_1d (dst_ip, bucket DESC)",
     "CREATE INDEX flow_pairs_1d_service_idx ON flow_pairs_1d (service, bucket DESC)",
 )
-
-
-def _group_positions(keys: str) -> str:
-    count = keys.count(",") + 2
-    return ", ".join(str(i) for i in range(1, count + 1))
-
-
-def _backfill_1h(kind: str, keys: str) -> str:
-    return (
-        f"INSERT INTO flow_{kind}_1h (bucket, {keys}, bytes, packets, flows) "
-        f"SELECT time_bucket(INTERVAL '1 hour', bucket), {keys}, "
-        f"sum(bytes)::bigint, sum(packets)::bigint, sum(flows)::bigint "
-        f"FROM flow_{kind}_5m "
-        f"WHERE bucket < time_bucket(INTERVAL '1 hour', now()) "
-        f"GROUP BY {_group_positions(keys)}"
-    )
-
-
-def _backfill_1d(kind: str, keys: str) -> str:
-    return (
-        f"INSERT INTO flow_{kind}_1d (bucket, {keys}, bytes, packets, flows) "
-        f"SELECT time_bucket(INTERVAL '1 day', bucket), {keys}, "
-        f"sum(bytes)::bigint, sum(packets)::bigint, sum(flows)::bigint "
-        f"FROM flow_{kind}_1h "
-        f"WHERE bucket < time_bucket(INTERVAL '1 day', now()) "
-        f"GROUP BY {_group_positions(keys)}"
-    )
 
 
 def _create_table(name: str, columns: str, keys: str) -> str:
@@ -222,17 +122,6 @@ def upgrade() -> None:
         )
         """
     )
-
-    # Блокируем вставку в flow_records на время снимка, чтобы пять проходов
-    # backfill видели согласованный набор строк даже при работающем старом
-    # коллекторе. Хвост после смены контейнера подхватит startup-repair.
-    op.execute("LOCK TABLE flow_records IN SHARE MODE")
-    for statement in _BACKFILL_5M:
-        op.execute(statement)
-    for kind, (_columns, keys) in _SCHEMA.items():
-        op.execute(_backfill_1h(kind, keys))
-        if "1d" in _SUFFIXES[kind]:
-            op.execute(_backfill_1d(kind, keys))
 
     for statement in _INDEXES:
         op.execute(statement)

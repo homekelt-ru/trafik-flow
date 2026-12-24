@@ -40,6 +40,32 @@ async def _rollup_loop(repository: Repository, stop: asyncio.Event) -> None:
             pass
 
 
+async def _backfill_loop(repository: Repository, stop: asyncio.Event) -> None:
+    """Фоновое дозаполнение истории из flow_records после обновления."""
+    while not stop.is_set():
+        try:
+            more = await repository.backfill_flow_rollups_step()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Не удалось дозаполнить исторические агрегаты потоков: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=10.0)
+            except asyncio.TimeoutError:
+                pass
+            continue
+        if not more:
+            return
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=0.2)
+        except asyncio.TimeoutError:
+            pass
+
+
 async def _run_forever(
     collector: TrafficCollector, receiver: FlowReceiver, repository: Repository
 ) -> None:
@@ -58,7 +84,8 @@ async def _run_forever(
     snmp_task = asyncio.create_task(collector.run_forever(stop))
     flow_task = asyncio.create_task(receiver.run(stop))
     rollup_task = asyncio.create_task(_rollup_loop(repository, stop))
-    tasks = (snmp_task, flow_task, rollup_task)
+    backfill_task = asyncio.create_task(_backfill_loop(repository, stop))
+    tasks = (snmp_task, flow_task, rollup_task, backfill_task)
     try:
         done, _ = await asyncio.wait(
             {snmp_task, flow_task}, return_when=asyncio.FIRST_COMPLETED
@@ -70,8 +97,9 @@ async def _run_forever(
                 failure = exc
                 break
         stop.set()
-        if not rollup_task.done():
-            rollup_task.cancel()
+        for task in (rollup_task, backfill_task):
+            if not task.done():
+                task.cancel()
         results = await asyncio.gather(*tasks, return_exceptions=True)
         if failure is not None:
             raise failure
