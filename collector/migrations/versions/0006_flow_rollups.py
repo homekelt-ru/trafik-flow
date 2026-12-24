@@ -144,12 +144,14 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # 1d_live зависит от 1h_live, а live-вью — от flow_rollup_state.
+    for kind in _SCHEMA:
+        if "1d" in _SUFFIXES[kind]:
+            op.execute(f"DROP VIEW IF EXISTS flow_{kind}_1d_live")
+    for kind in _SCHEMA:
+        op.execute(f"DROP VIEW IF EXISTS flow_{kind}_1h_live")
     op.execute("DROP TABLE IF EXISTS flow_rollup_dirty")
     op.execute("DROP TABLE IF EXISTS flow_rollup_state")
-    for kind in _SCHEMA:
-        suffixes = ("1h",) if kind == "stats" else ("1h", "1d")
-        for suffix in suffixes:
-            op.execute(f"DROP VIEW IF EXISTS flow_{kind}_{suffix}_live")
     for kind in _SCHEMA:
         for suffix in reversed(_SUFFIXES[kind]):
             op.execute(f"DROP TABLE IF EXISTS flow_{kind}_{suffix} CASCADE")

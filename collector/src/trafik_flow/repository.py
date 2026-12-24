@@ -439,6 +439,7 @@ def _flow_table_granularity(table: str) -> int:
 
 _MAX_ERROR_LENGTH = 1000
 _ROLLUP_REFRESH_LOCK_ID = 815_202_001
+_ROLLUP_HOUR_LOCK_NS = 815_202
 
 
 def _row_to_stored_device(row: tuple[Any, ...]) -> StoredDevice:
@@ -1036,6 +1037,11 @@ class Repository:
         async with self._connection() as conn:
             async with conn.transaction():
                 if flows:
+                    rollups, dirty_hours = _collect_flow_rollups(flows)
+                    # Разделяемые блокировки на час(ы): backfill/rebuild
+                    # пересобирает пересекающиеся корзины под эксклюзивной
+                    # блокировкой, поэтому live-запись и пересборка не гоняются.
+                    await self._lock_hours_shared(conn, dirty_hours)
                     rows = [
                         (
                             flow.timestamp,
@@ -1061,7 +1067,6 @@ class Repository:
                         async with cursor.copy(_COPY_FLOW_RECORDS) as copy:
                             for row in rows:
                                 await copy.write_row(row)
-                    rollups, dirty_hours = _collect_flow_rollups(flows)
                     for table, _keys, _values in _ROLLUP_SPECS:
                         rollup_rows = rollups[table]
                         if not rollup_rows:
@@ -1106,11 +1111,36 @@ class Repository:
                     async with conn.cursor() as cursor:
                         await cursor.executemany(_UPSERT_FLOW_EXPORTER, exporter_rows)
 
+    async def _lock_hours_shared(
+        self, conn: AsyncConnection, hours: Sequence[datetime]
+    ) -> None:
+        keys = sorted({int(_bucket_hour(hour).timestamp()) // 3600 for hour in hours})
+        for key in keys:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock_shared(%s, %s)",
+                (_ROLLUP_HOUR_LOCK_NS, key),
+            )
+
+    async def _lock_hours_exclusive(
+        self, conn: AsyncConnection, start: datetime, end: datetime
+    ) -> None:
+        if start >= end:
+            return
+        current = _bucket_hour(start)
+        last = _bucket_hour(end - timedelta(microseconds=1))
+        while current <= last:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(%s, %s)",
+                (_ROLLUP_HOUR_LOCK_NS, int(current.timestamp()) // 3600),
+            )
+            current += timedelta(hours=1)
+
     async def _recompute_hour_range(
         self, conn: AsyncConnection, start_hour: datetime, end_hour: datetime
     ) -> None:
         if start_hour >= end_hour:
             return
+        await self._lock_hours_exclusive(conn, start_hour, end_hour)
         for kind, keys in _ROLLUP_COMMON:
             key_sql = ", ".join(keys)
             group_sql = ", ".join(str(i) for i in range(1, len(keys) + 2))
@@ -1230,6 +1260,26 @@ class Repository:
                 dirty_rows = await cursor.fetchall()
                 dirty_map = {row[0]: row[1] for row in dirty_rows}
 
+                # Сначала берём блокировки всех затронутых часов в едином
+                # возрастающем порядке — иначе возможен deadlock с save_flow_batch.
+                affected_hours: set[datetime] = set()
+                if hours_ready < closed_hour:
+                    hour_cursor = hours_ready
+                    while hour_cursor < closed_hour:
+                        affected_hours.add(hour_cursor)
+                        hour_cursor += timedelta(hours=1)
+                for hour_bucket in dirty_map:
+                    if hour_bucket < hours_ready:
+                        affected_hours.add(_bucket_hour(hour_bucket))
+                for hour_bucket in sorted(affected_hours):
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(%s, %s)",
+                        (
+                            _ROLLUP_HOUR_LOCK_NS,
+                            int(hour_bucket.timestamp()) // 3600,
+                        ),
+                    )
+
                 if hours_ready < closed_hour:
                     await self._recompute_hour_range(conn, hours_ready, closed_hour)
                 for hour_bucket in sorted(dirty_map):
@@ -1240,12 +1290,15 @@ class Repository:
 
                 if days_ready < closed_day:
                     await self._recompute_day_range(conn, days_ready, closed_day)
-                for hour_bucket in sorted(dirty_map):
+                dirty_days: set[datetime] = set()
+                for hour_bucket in dirty_map:
                     day_bucket = _bucket_day(hour_bucket)
                     if day_bucket >= closed_day:
                         continue
                     if days_ready < closed_day and day_bucket >= days_ready:
                         continue
+                    dirty_days.add(day_bucket)
+                for day_bucket in sorted(dirty_days):
                     await self._recompute_day_range(
                         conn, day_bucket, day_bucket + timedelta(days=1)
                     )
@@ -1273,12 +1326,16 @@ class Repository:
 
         Запускается при старте коллектора: подхватывает строки, записанные
         старым контейнером во время обновления/перезапуска, и исключает
-        расхождение агрегатов с flow_records.
+        расхождение агрегатов с flow_records. После успешной пересборки
+        сохраняет курсор backfill, чтобы фон не пропустил это окно при сбое.
         """
         reference = as_of if as_of is not None else datetime.now(timezone.utc)
         utc = reference.astimezone(timezone.utc)
         start = _bucket_5m(utc - timedelta(minutes=max(1, minutes)))
-        end = utc + timedelta(microseconds=1)
+        # Верхняя граница — начало следующей 5m-корзины: включает текущую
+        # корзину целиком (в том числе записи с опережающими часами внутри
+        # неё) и не трогает более поздние корзины.
+        end_bucket = _bucket_5m(utc) + timedelta(minutes=5)
         async with self._connection() as conn:
             async with conn.transaction():
                 await conn.execute("SET LOCAL lock_timeout = '5s'")
@@ -1286,14 +1343,19 @@ class Repository:
                 await conn.execute(
                     "SELECT pg_advisory_xact_lock(%s)", (_ROLLUP_REFRESH_LOCK_ID,)
                 )
+                await self._lock_hours_exclusive(conn, start, end_bucket)
                 for kind, _keys in _ROLLUP_COMMON:
                     await conn.execute(
-                        f"DELETE FROM flow_{kind}_5m WHERE bucket >= %s", (start,)
+                        f"DELETE FROM flow_{kind}_5m "
+                        "WHERE bucket >= %s AND bucket < %s",
+                        (start, end_bucket),
                     )
                 for statement in _RAW_ROLLUP_INSERT:
-                    await conn.execute(statement, (start, end))
+                    await conn.execute(statement, (start, end_bucket))
                 dirty_start = _bucket_hour(start)
-                dirty_end = _bucket_hour(utc)
+                dirty_end = _bucket_hour(
+                    end_bucket - timedelta(microseconds=1)
+                )
                 await conn.execute(
                     """
                     INSERT INTO flow_rollup_dirty (bucket, changed_at)
@@ -1304,6 +1366,15 @@ class Repository:
                     SET changed_at = EXCLUDED.changed_at
                     """,
                     (dirty_start, dirty_end),
+                )
+                # Если курсор backfill ещё не задан, продолжаем с более старой
+                # границы уже пересобранного окна. При ошибке rebuild курсор не
+                # появится, и backfill начнёт с текущей 5m-корзины.
+                await conn.execute(
+                    "INSERT INTO app_settings (key, value, updated_at) "
+                    "VALUES ('flow_backfill_cursor', %s, now()) "
+                    "ON CONFLICT (key) DO NOTHING",
+                    (start.isoformat(),),
                 )
 
     async def backfill_flow_rollups_step(
@@ -1328,13 +1399,18 @@ class Repository:
                     "WHERE key IN ('flow_backfill_cursor', 'flow_backfill_min')"
                 )
                 values = {row[0]: row[1] for row in await cursor.fetchall()}
-                if "flow_backfill_cursor" not in values:
-                    backfill_cursor = _bucket_5m(utc - timedelta(minutes=30))
-                    min_cursor = await conn.execute(
-                        "SELECT min(time) FROM flow_records"
+                if "flow_backfill_cursor" in values:
+                    backfill_cursor = datetime.fromisoformat(
+                        values["flow_backfill_cursor"]
                     )
-                    min_row = await min_cursor.fetchone()
-                    min_time = min_row[0] if min_row is not None else None
+                    if backfill_cursor.tzinfo is None:
+                        backfill_cursor = backfill_cursor.replace(
+                            tzinfo=timezone.utc
+                        )
+                else:
+                    # Нет курсора (например, startup-rebuild не удался):
+                    # начинаем с текущей 5m-корзины, чтобы не пропустить её.
+                    backfill_cursor = _bucket_5m(utc) + timedelta(minutes=5)
                     await conn.execute(
                         "INSERT INTO app_settings (key, value, updated_at) "
                         "VALUES ('flow_backfill_cursor', %s, now()) "
@@ -1342,6 +1418,20 @@ class Repository:
                         "value = EXCLUDED.value, updated_at = now()",
                         (backfill_cursor.isoformat(),),
                     )
+
+                if "flow_backfill_min" in values:
+                    min_raw = values["flow_backfill_min"]
+                    if not min_raw:
+                        return False
+                    min_time = datetime.fromisoformat(min_raw)
+                    if min_time.tzinfo is None:
+                        min_time = min_time.replace(tzinfo=timezone.utc)
+                else:
+                    min_cursor = await conn.execute(
+                        "SELECT min(time) FROM flow_records"
+                    )
+                    min_row = await min_cursor.fetchone()
+                    min_time = min_row[0] if min_row is not None else None
                     if min_time is None:
                         await conn.execute(
                             "INSERT INTO app_settings (key, value, updated_at) "
@@ -1358,20 +1448,6 @@ class Repository:
                         "value = EXCLUDED.value, updated_at = now()",
                         (min_time.isoformat(),),
                     )
-                else:
-                    backfill_cursor = datetime.fromisoformat(
-                        values["flow_backfill_cursor"]
-                    )
-                    if backfill_cursor.tzinfo is None:
-                        backfill_cursor = backfill_cursor.replace(
-                            tzinfo=timezone.utc
-                        )
-                    min_raw = values.get("flow_backfill_min", "")
-                    if not min_raw:
-                        return False
-                    min_time = datetime.fromisoformat(min_raw)
-                    if min_time.tzinfo is None:
-                        min_time = min_time.replace(tzinfo=timezone.utc)
 
                 backfill_cursor = _bucket_5m(backfill_cursor)
                 min_bucket = _bucket_5m(min_time)
@@ -1384,6 +1460,9 @@ class Repository:
                     chunk_start = min_bucket
                 if chunk_start >= backfill_cursor:
                     return False
+                await self._lock_hours_exclusive(
+                    conn, chunk_start, backfill_cursor
+                )
                 for kind, _keys in _ROLLUP_COMMON:
                     await conn.execute(
                         f"DELETE FROM flow_{kind}_5m "

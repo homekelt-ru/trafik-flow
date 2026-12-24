@@ -1139,6 +1139,173 @@ async def test_flow_backfill_step_restores_history_in_chunks() -> None:
     assert summary["sources"] == 1
 
 
+async def test_rebuild_handles_future_bucket_and_sets_cursor() -> None:
+    repo = _repo()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    future_ts = now + timedelta(hours=2)
+    current_ts = now
+    await repo.save_flow_batch(
+        [
+            FlowRecord(
+                timestamp=current_ts,
+                exporter="192.0.2.1",
+                exporter_id=1,
+                src_ip="10.0.0.1",
+                dst_ip="10.0.0.2",
+                protocol=6,
+                src_port=12345,
+                dst_port=443,
+                bytes=100,
+                packets=1,
+                flows=1,
+            ),
+            FlowRecord(
+                timestamp=future_ts,
+                exporter="192.0.2.1",
+                exporter_id=1,
+                src_ip="10.0.0.9",
+                dst_ip="10.0.0.10",
+                protocol=6,
+                src_port=12345,
+                dst_port=443,
+                bytes=999,
+                packets=1,
+                flows=1,
+            ),
+        ],
+        [],
+    )
+    future_bucket = future_ts.replace(
+        minute=(future_ts.minute // 5) * 5, second=0, microsecond=0
+    )
+    current_bucket = now.replace(
+        minute=(now.minute // 5) * 5, second=0, microsecond=0
+    )
+    await repo.rebuild_recent_flow_rollups(as_of=now)
+    with _connect() as conn:
+        future_rows = conn.execute(
+            "SELECT count(*) FROM flow_stats_5m WHERE bucket = %s",
+            (future_bucket,),
+        ).fetchone()[0]
+        current_rows = conn.execute(
+            "SELECT count(*) FROM flow_stats_5m WHERE bucket = %s",
+            (current_bucket,),
+        ).fetchone()[0]
+        cursor = conn.execute(
+            "SELECT value FROM app_settings "
+            "WHERE key = 'flow_backfill_cursor'"
+        ).fetchone()
+    assert future_rows == 1
+    assert current_rows == 1
+    expected_start = (
+        datetime.fromtimestamp(
+            int((now - timedelta(minutes=30)).timestamp())
+            - int((now - timedelta(minutes=30)).timestamp()) % 300,
+            tz=timezone.utc,
+        )
+    )
+    assert cursor is not None
+    assert datetime.fromisoformat(cursor[0]) == expected_start
+
+
+async def test_failed_rebuild_backfill_includes_current_bucket() -> None:
+    repo = _repo()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    await repo.save_flow_batch(
+        [
+            FlowRecord(
+                timestamp=now,
+                exporter="192.0.2.1",
+                exporter_id=1,
+                src_ip="10.0.0.1",
+                dst_ip="10.0.0.2",
+                protocol=6,
+                src_port=12345,
+                dst_port=443,
+                bytes=321,
+                packets=1,
+                flows=1,
+            )
+        ],
+        [],
+    )
+    with _connect(autocommit=True) as conn:
+        conn.execute(
+            "TRUNCATE TABLE flow_stats_5m, flow_sources_5m, "
+            "flow_destinations_5m, flow_ports_5m, flow_pairs_5m, "
+            "flow_stats_1h, flow_sources_1h, flow_destinations_1h, "
+            "flow_ports_1h, flow_pairs_1h, flow_rollup_dirty"
+        )
+        conn.execute("DELETE FROM app_settings WHERE key LIKE 'flow_backfill%'")
+    # Курсора нет (имитация сбоя startup-rebuild): backfill должен взять
+    # текущую 5m-корзину, а не начинать с now-30m.
+    await repo.backfill_flow_rollups_step(chunk_minutes=15, as_of=now)
+    with _connect() as conn:
+        current_bucket = now.replace(
+            minute=(now.minute // 5) * 5, second=0, microsecond=0
+        )
+        rows = conn.execute(
+            "SELECT sum(bytes) FROM flow_stats_5m WHERE bucket = %s",
+            (current_bucket,),
+        ).fetchone()[0]
+    assert rows == 321
+
+
+async def test_concurrent_save_and_backfill_do_not_conflict_or_double() -> None:
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    old_ts = (now - timedelta(hours=3)).replace(
+        minute=10, second=0, microsecond=0
+    )
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO flow_records (
+                time, exporter_ip, exporter_id, src_ip, dst_ip, protocol,
+                src_port, dst_port, input_if, output_if, direction,
+                bytes, packets, flows
+            ) VALUES (
+                %s, '192.0.2.1', 1, '10.0.0.1', '10.0.0.2', 6,
+                10000, 443, 1, 2, 0, 400, 1, 1
+            )
+            """,
+            (old_ts,),
+        )
+    repo_backfill = _repo()
+    repo_save = _repo()
+    as_of = old_ts + timedelta(minutes=35)
+    second = FlowRecord(
+        timestamp=old_ts + timedelta(seconds=20),
+        exporter="192.0.2.1",
+        exporter_id=1,
+        src_ip="10.0.0.1",
+        dst_ip="10.0.0.2",
+        protocol=6,
+        src_port=10001,
+        dst_port=443,
+        bytes=600,
+        packets=1,
+        flows=1,
+    )
+    await asyncio.gather(
+        repo_backfill.backfill_flow_rollups_step(
+            chunk_minutes=120, as_of=as_of
+        ),
+        repo_save.save_flow_batch([second], []),
+    )
+    bucket = old_ts.replace(minute=10, second=0, microsecond=0)
+    with _connect() as conn:
+        total_5m = conn.execute(
+            "SELECT sum(bytes) FROM flow_stats_5m WHERE bucket = %s",
+            (bucket,),
+        ).fetchone()[0]
+        total_raw = conn.execute(
+            "SELECT sum(bytes) FROM flow_records WHERE time >= %s AND time < %s",
+            (old_ts - timedelta(minutes=1), old_ts + timedelta(minutes=1)),
+        ).fetchone()[0]
+    assert total_5m == 1000
+    assert total_raw == 1000
+
+
 async def test_python_service_classification_matches_sql() -> None:
     cases = [
         (6, 12345, 443),
